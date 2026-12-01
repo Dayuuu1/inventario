@@ -38,13 +38,17 @@ class Compras:
                                                      "el costo promedio se actualizan solos.",
                                                      [boton("Nueva compra", ft.Icons.ADD, accion(self.nueva),
                                                             "primario")]))
+        self.zonas = {}
+
+        def z(clave, control):
+            return estilo.zona(self.zonas, clave, control)
         self.lista_vista = ft.Column([
-            estilo.encabezado("Compras", self.subtitulo, [boton("Nueva compra", ft.Icons.ADD, accion(self.nueva),
-                                                                "primario")]),
-            ft.Row(list(self.kpis.values()), spacing=14),
-            self.periodo.control,
-            ft.Row([self.buscar, self.proveedor, self.estado], spacing=10),
-            self.tabla.control,
+            estilo.encabezado("Compras", self.subtitulo, [z("acciones", boton("Nueva compra", ft.Icons.ADD,
+                                                                              accion(self.nueva), "primario"))]),
+            z("kpis", ft.Row(list(self.kpis.values()), spacing=14)),
+            z("periodo", self.periodo.control),
+            z("filtros", ft.Row([self.buscar, self.proveedor, self.estado], spacing=10)),
+            z("tabla", self.tabla.control),
         ], spacing=14, expand=True)
         self.control = ft.Container(self.lista_vista, padding=ft.Padding.symmetric(horizontal=28, vertical=24),
                                     expand=True)

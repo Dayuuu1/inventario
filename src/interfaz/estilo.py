@@ -356,6 +356,25 @@ def tarjeta(contenido, padding=18, expand=None, width=None, height=None, bgcolor
                                             color=ft.Colors.with_opacity(0.10, "#0F172A")))
 
 
+def zona(registro, clave, control):
+    """Anota `control` en `registro` (el dict `zonas` de una vista) para que la guía de uso pueda resaltarlo.
+
+    Si no es un Container se envuelve en uno transparente que hereda su `expand` y `visible`: el diseño no cambia
+    y la guía tiene dónde poner el fondo y el anillo del resaltado. La clave de desplazamiento permite traerlo a la
+    vista cuando está más abajo en una columna con scroll.
+    """
+    if isinstance(control, ft.Container):
+        envoltura = control
+    else:
+        envoltura = ft.Container(control, bgcolor=ft.Colors.TRANSPARENT, border_radius=RADIO,
+                                 clip_behavior=ft.ClipBehavior.NONE, expand=control.expand,
+                                 visible=control.visible)
+    if envoltura.key is None:
+        envoltura.key = ft.ScrollKey(f"guia-{clave}-{id(registro)}")
+    registro[clave] = envoltura
+    return envoltura
+
+
 def insignia(texto_, color, icono=None, tam=11.5):
     contenido = ft.Text(texto_, size=tam, weight=ft.FontWeight.W_600, color=color)
     if icono:

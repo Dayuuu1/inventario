@@ -35,6 +35,9 @@ class PaginaFalsa:
         self.loop = asyncio.new_event_loop()
         self.tareas = []
         self.theme_mode = ft.ThemeMode.LIGHT
+        self.overlay = []
+        self.bgcolor = None
+        self.height = 900
 
     def add(self, *controles):
         self.controles = controles
@@ -405,3 +408,121 @@ def test_asistente_se_puede_repetir_tras_un_fallo(tmp_path, monkeypatch):
     assert not asistente.error.visible
     db.cerrar()
     aplicacion.page.loop.close()
+
+
+# ── Guías de uso ──
+
+class _Tecla:
+    def __init__(self, key, ctrl=False):
+        self.key, self.ctrl, self.shift, self.alt, self.meta = key, ctrl, False, False, False
+
+
+def _foto(raiz):
+    """Las propiedades que la guía toca, de todos los controles del árbol."""
+    from interfaz.guia import _hijos
+    foto, pila, vistos = {}, [raiz], set()
+    while pila:
+        nodo = pila.pop()
+        if id(nodo) in vistos:
+            continue
+        vistos.add(id(nodo))
+        foto[id(nodo)] = tuple(repr(getattr(nodo, a, None)) for a in ("opacity", "bgcolor", "shadow"))
+        pila.extend(_hijos(nodo))
+    return foto
+
+
+def test_cada_vista_tiene_su_guia_y_sus_zonas(app):
+    from interfaz.app import SECCIONES
+    from interfaz.guia import GUIAS
+    for clave, *_ in SECCIONES:
+        app.ir(clave)
+        vista = app.secciones[clave]
+        assert clave in GUIAS, clave
+        zonas = getattr(vista, "zonas", {})
+        faltan = [p.zona for p in GUIAS[clave][2] if p.zona and p.zona not in zonas]
+        assert not faltan, (clave, faltan)
+        assert all(isinstance(c, ft.Container) for c in zonas.values()), clave
+        assert not _problemas_de_diseno(vista.control), clave
+
+
+def test_la_guia_resalta_y_deja_todo_como_estaba(app, db):
+    from interfaz.app import SECCIONES
+    from interfaz.guia import ATENUADO
+    for clave, *_ in SECCIONES:
+        app.ir(clave)
+        antes = _foto(app.raiz)
+        assert app.guia.iniciar(clave), clave
+        assert app.guia.activa and app.page.overlay == [app.guia.capa]
+        assert app.guia.pasos[0][1] is None     # primero, para qué sirve la vista
+        for n, (paso, control) in enumerate(app.guia.pasos):
+            assert app.guia.i == n
+            if control is not None:              # el componente se ilumina con su anillo…
+                assert control.shadow and len(control.shadow) == 2, (clave, paso.zona)
+                assert app.raiz.content.opacity != ATENUADO
+            else:                                # …o, sin componente, se atenúa todo
+                assert app.raiz.content.opacity == ATENUADO
+            app.guia.siguiente()
+        assert not app.guia.activa and app.page.overlay == []
+        assert _foto(app.raiz) == antes, clave
+        assert clave in db.guias("admin")["vistas"]
+
+
+def test_recorrido_general_y_teclado(app, db):
+    assert app.guia.iniciar("general")
+    zonas = [p.zona for p, _ in app.guia.pasos]
+    assert "menu:vender" in zonas and "ayuda" in zonas and len(zonas) == 16
+    correr(app, app._tecla(_Tecla("Arrow Right")))
+    correr(app, app._tecla(_Tecla("Arrow Right")))
+    assert app.guia.i == 2
+    correr(app, app._tecla(_Tecla("Arrow Left")))
+    assert app.guia.i == 1
+    correr(app, app._tecla(_Tecla("F1")))         # los atajos no actúan con la guía en pantalla
+    assert app.seccion == "panel" and app.guia.activa
+    correr(app, app._tecla(_Tecla("Escape")))
+    assert not app.guia.activa and "general" in db.guias("admin")["vistas"]
+
+
+def test_guias_automaticas_la_primera_vez(app, db):
+    app.page.tareas.clear()
+    app.cerrar_sesion()
+    app.iniciar_sesion(db.autenticar("admin", "Clave2026")[0])
+    programadas = [args[0] for funcion, args in app.page.tareas if funcion == app.guia._mostrar_luego]
+    assert programadas == ["general"]             # el recorrido va antes que las guías de cada vista
+    correr(app, app.guia._mostrar_luego("general"))
+    assert app.guia.activa and app.guia.automatica
+    app.page.tareas.clear()
+    while app.guia.activa:
+        app.guia.siguiente()
+    programadas = [args[0] for funcion, args in app.page.tareas if funcion == app.guia._mostrar_luego]
+    assert programadas == ["panel"]               # termina el recorrido: sigue la guía de la vista
+    correr(app, app.guia._mostrar_luego("panel"))
+    assert app.guia.clave == "panel"
+    app.guia.no_mostrar_mas()
+    assert not app.guia.activa and db.guias("admin")["automaticas"] is False
+    app.page.tareas.clear()
+    app.ir("productos")
+    assert not [f for f, _ in app.page.tareas if f == app.guia._mostrar_luego]
+    app.guia.reiniciar()
+    assert db.guias("admin") == {"vistas": [], "automaticas": True}
+
+
+def test_un_enter_durante_la_guia_no_cobra(app, db):
+    app.ir("vender")
+    v = app.secciones["vender"]
+    v.agregar(db.productos()[0])
+    app.cerrar_dialogos()
+    assert app.guia.iniciar("vender")
+    correr(app, v._enter())
+    assert not app.hay_dialogo() and v.hay_venta()
+    app.guia.cerrar()
+
+
+def test_el_cajero_solo_ve_lo_suyo_en_el_recorrido(app, db):
+    db.crear_usuario("caja1", "Pedro Quispe", "cajero", "Clave2026")
+    app.cerrar_sesion()
+    app.iniciar_sesion(db.autenticar("caja1", "Clave2026")[0])
+    assert app.guia.iniciar("general")
+    zonas = {p.zona for p, _ in app.guia.pasos}
+    assert "menu:vender" in zonas and "menu:ajustes" not in zonas and "menu:reportes" not in zonas
+    app.guia.cerrar()
+    assert db.guias("caja1")["vistas"] == ["general"] and db.guias("admin")["vistas"] == []

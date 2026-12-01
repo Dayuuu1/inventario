@@ -66,13 +66,18 @@ class Productos:
                                     on_click=tarea(self._plantilla)),
                    ft.PopupMenuItem(content="Exportar el catálogo a Excel", icon=ft.Icons.TABLE_VIEW_OUTLINED,
                                     on_click=tarea(self._exportar))])
-        acciones = [menu, boton("Etiquetas", ft.Icons.QR_CODE_2, accion(self._etiquetas),
-                                tooltip="Imprimir etiquetas con código de barras y precio"),
-                    boton("Nuevo producto", ft.Icons.ADD, accion(self.editar, None), "primario")]
+        self.zonas = {}
+
+        def z(clave, control):
+            return estilo.zona(self.zonas, clave, control)
+        acciones = [z("importar", menu),
+                    z("etiquetas", boton("Etiquetas", ft.Icons.QR_CODE_2, accion(self._etiquetas),
+                                         tooltip="Imprimir etiquetas con código de barras y precio")),
+                    z("nuevo", boton("Nuevo producto", ft.Icons.ADD, accion(self.editar, None), "primario"))]
         self.control = ft.Container(ft.Column([
             estilo.encabezado("Productos", self.subtitulo, acciones),
-            ft.Row([self.buscar, self.categoria, self.filtro], spacing=10),
-            self.tabla.control,
+            z("filtros", ft.Row([self.buscar, self.categoria, self.filtro], spacing=10)),
+            z("tabla", self.tabla.control),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 
     def al_mostrar(self):

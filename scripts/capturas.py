@@ -6,6 +6,7 @@
         type:Demo2026 key:Enter wait:3 shot:panel
 
 Acciones: shot:<nombre> · click:x,y · wait:<s> · type:<texto> · key:<tecla> · scroll:x,y,dy
+La primera vez de cada usuario aparece la guía de uso encima de todo: key:Escape la cierra.
 """
 
 import os

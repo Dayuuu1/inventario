@@ -44,9 +44,11 @@ class Ajustes:
         self.apartado = "negocio"
         self.menu = ft.Column(spacing=2)
         self.cuerpo = ft.Container(expand=True)
+        self.zonas = {}
         self.control = ft.Container(ft.Column([
             estilo.encabezado("Ajustes", "Personaliza el sistema para tu negocio. Los cambios quedan en la bitácora"),
-            ft.Row([ft.Container(self.menu, width=230), ft.Container(self.cuerpo, expand=True)], spacing=20,
+            ft.Row([estilo.zona(self.zonas, "menu", ft.Container(self.menu, width=230)),
+                    estilo.zona(self.zonas, "cuerpo", ft.Container(self.cuerpo, expand=True))], spacing=20,
                    expand=True, vertical_alignment=ft.CrossAxisAlignment.START),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 

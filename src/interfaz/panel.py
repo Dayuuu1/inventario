@@ -48,37 +48,44 @@ class Panel:
             acciones.append(boton("Nuevo producto", ft.Icons.ADD, accion(self._nuevo_producto)))
         if app.puede("vender"):
             acciones.append(boton("Nueva venta", ft.Icons.ADD_SHOPPING_CART, accion(app.ir, "vender"), "primario"))
+        self.zonas = {}
+
+        def z(clave, control):
+            return estilo.zona(self.zonas, clave, control)
         leyenda = [estilo.punto(Marca.primario), secundario("Ventas", 12)]
         if self.ver_costos:
             leyenda += [estilo.punto(estilo.VERDE), secundario("Utilidad", 12)]
         filas = [
-            estilo.encabezado("", ft.Column([self.saludo, self.fecha], spacing=2), acciones),
-            ft.Row(list(self.kpis.values()), spacing=14),
+            estilo.encabezado("", ft.Column([self.saludo, self.fecha], spacing=2),
+                              [z("acciones", ft.Row(acciones, spacing=8))] if acciones else []),
+            z("kpis", ft.Row(list(self.kpis.values()), spacing=14)),
             ft.Row([
-                tarjeta(ft.Column([
+                z("grafico", tarjeta(ft.Column([
                     ft.Row([ft.Text(f"Ventas de los últimos {DIAS_GRAFICO} días" if self.ventas_visibles else
                                     "Salidas por venta de los últimos 14 días", size=15, weight=ft.FontWeight.W_700),
                             ft.Container(expand=True), *leyenda], spacing=6),
-                    self.grafico], spacing=12), expand=True),
-                tarjeta(ft.Column([ft.Text("Formas de pago de hoy", size=15, weight=ft.FontWeight.W_700),
-                                   self.metodos], spacing=14), width=320, visible=self.ventas_visibles),
+                    self.grafico], spacing=12), expand=True)),
+                z("metodos", tarjeta(ft.Column([ft.Text("Formas de pago de hoy", size=15,
+                                                        weight=ft.FontWeight.W_700),
+                                                self.metodos], spacing=14), width=320,
+                                     visible=self.ventas_visibles)),
             ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.START),
             ft.Row([
-                tarjeta(ft.Column([
+                z("top", tarjeta(ft.Column([
                     ft.Row([ft.Text("Más vendidos (30 días)", size=15, weight=ft.FontWeight.W_700),
                             ft.Container(expand=True),
                             boton("Reportes", on_click=accion(app.ir, "reportes"), tipo="fantasma", alto=30)
                             if app.puede("reportes") else ft.Container()]),
-                    self.top], spacing=8), expand=True),
-                tarjeta(ft.Column([ft.Text("Requiere atención", size=15, weight=ft.FontWeight.W_700), self.alertas],
-                                  spacing=12), width=430),
+                    self.top], spacing=8), expand=True)),
+                z("alertas", tarjeta(ft.Column([ft.Text("Requiere atención", size=15, weight=ft.FontWeight.W_700),
+                                                self.alertas], spacing=12), width=430)),
             ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.START),
         ]
         if self.ventas_visibles:
-            filas.append(tarjeta(ft.Column([
+            filas.append(z("ultimas", tarjeta(ft.Column([
                 ft.Row([ft.Text("Últimas ventas", size=15, weight=ft.FontWeight.W_700), ft.Container(expand=True),
                         boton("Ver todas", on_click=accion(app.ir, "ventas"), tipo="fantasma", alto=30)]),
-                self.ultimas], spacing=8)))
+                self.ultimas], spacing=8))))
         self.control = ft.Container(ft.Column(filas, spacing=18, scroll=ft.ScrollMode.AUTO, expand=True),
                                     padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 

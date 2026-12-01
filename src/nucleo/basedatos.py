@@ -426,6 +426,19 @@ class BaseDatos:
                 pass
         return config.AJUSTES_DEFECTO.get(clave)
 
+    def guias(self, usuario) -> dict:
+        """Guías de uso que ya vio el usuario y si quiere que se muestren solas (por defecto, sí)."""
+        datos = self.ajuste(f"guias:{usuario.lower()}") or {}
+        return {"vistas": sorted(set(datos.get("vistas") or [])), "automaticas": bool(datos.get("automaticas", True))}
+
+    def guardar_guias(self, usuario, vistas=None, automaticas=None):
+        datos = self.guias(usuario)
+        if vistas is not None:
+            datos["vistas"] = sorted(set(vistas))
+        if automaticas is not None:
+            datos["automaticas"] = bool(automaticas)
+        self.guardar_ajustes(**{f"guias:{usuario.lower()}": datos})
+
     def guardar_ajustes(self, **cambios):
         with self._candado, self._con:
             for clave, valor in cambios.items():

@@ -41,12 +41,17 @@ class Ventas:
                                                      if app.puede("vender") else None))
         acciones = [boton("Nueva venta", ft.Icons.ADD_SHOPPING_CART, accion(app.ir, "vender"), "primario")] \
             if app.puede("vender") else []
+        self.zonas = {}
+
+        def z(clave, control):
+            return estilo.zona(self.zonas, clave, control)
         self.control = ft.Container(ft.Column([
-            estilo.encabezado("Ventas", self.subtitulo, acciones),
-            ft.Row(list(self.kpis.values()), spacing=14),
-            self.periodo.control,
-            ft.Row([self.buscar, self.estado], spacing=10),
-            self.tabla.control,
+            estilo.encabezado("Ventas", self.subtitulo, [z("acciones", ft.Row(acciones, spacing=8))] if acciones
+                              else []),
+            z("kpis", ft.Row(list(self.kpis.values()), spacing=14)),
+            z("periodo", self.periodo.control),
+            z("filtros", ft.Row([self.buscar, self.estado], spacing=10)),
+            z("tabla", self.tabla.control),
         ], spacing=14, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 
     def al_mostrar(self):

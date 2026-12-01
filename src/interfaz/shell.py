@@ -26,14 +26,18 @@ class Shell:
     def __init__(self, app):
         self.app = app
         self.items = {}
+        self.zonas = {}                 # componentes que explica el recorrido general (guia.py)
+        self.y_menu = {}                # altura aproximada de cada ítem del menú (para ubicar la tarjeta de la guía)
         self.area = ft.Container(expand=True, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW)
         self.caja_punto = estilo.punto(estilo.GRIS)
         self.caja_texto = ft.Text("", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT)
         almacen = app.db.almacen(app.db.almacen_de_venta())
         barra_estado = ft.Container(
-            height=28, bgcolor=ft.Colors.SURFACE, padding=ft.Padding.symmetric(horizontal=16),
+            height=28, bgcolor=ft.Colors.SURFACE, padding=ft.Padding.only(left=6, right=16),
             border=ft.Border(top=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
             content=ft.Row([
+                estilo.zona(self.zonas, "ayuda", self._menu_ayuda()),
+                ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
                 self.caja_punto, self.caja_texto, ft.Container(expand=True),
                 ft.Icon(ft.Icons.WAREHOUSE_OUTLINED, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                 estilo.secundario(f"Vende desde: {almacen['nombre'] if almacen else '—'}", 11.5),
@@ -42,6 +46,7 @@ class Shell:
                 ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
                 estilo.secundario(f"{config.APP_NOMBRE} {config.APP_VERSION}", 11.5),
             ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        self.zonas["estado"] = barra_estado
         self.lateral = ft.Container(width=ANCHO_LATERAL, bgcolor=Marca.lateral, content=self._lateral())
         self.control = ft.Row([
             self.lateral,
@@ -64,16 +69,23 @@ class Shell:
         ], spacing=12), padding=ft.Padding.only(left=18, right=12, top=20, bottom=12))
 
         items, grupo_actual = [], None
+        # Alturas aproximadas (cabecera de 72 px u 88 si el nombre ocupa dos líneas; títulos de grupo de 30 px e
+        # ítems de 40, separados por 2): solo sirven para poner la tarjeta de la guía junto al ítem que explica.
+        y = 88 if len(ajustes.get("empresa_nombre") or config.APP_NOMBRE) > 18 else 72
         for clave, texto_, icono, icono_activo, grupo in SECCIONES:
             if not app.puede(clave):
                 continue
             if grupo != grupo_actual and grupo:
+                y += 30
                 items.append(ft.Container(
                     ft.Text(grupo.upper(), size=10, weight=ft.FontWeight.W_600,
                             color=ft.Colors.with_opacity(0.45, "#FFFFFF"), style=ft.TextStyle(letter_spacing=1)),
                     padding=ft.Padding.only(left=22, top=12, bottom=4)))
             grupo_actual = grupo
             items.append(self._item(clave, texto_, icono, icono_activo))
+            self.zonas[f"menu:{clave}"] = items[-1]
+            self.y_menu[f"menu:{clave}"] = y + 20
+            y += 42
 
         vender = ft.Container(
             ft.Row([ft.Icon(ft.Icons.ADD_SHOPPING_CART, size=19, color="#FFFFFF"),
@@ -83,6 +95,7 @@ class Shell:
             bgcolor=Marca.boton, border_radius=10, height=42, on_click=accion(app.ir, "vender"), ink=True,
             tooltip="Ir al punto de venta (F1)", margin=ft.Margin.symmetric(horizontal=14),
             visible=app.puede("vender"))
+        self.zonas["nueva_venta"] = vender
 
         usuario = app.usuario
         rol = config.ROLES[usuario["rol"]][0]
@@ -107,6 +120,7 @@ class Shell:
             menu,
         ], spacing=10), padding=ft.Padding.only(left=16, right=6, top=10, bottom=12),
             border=ft.Border(top=ft.BorderSide(1, ft.Colors.with_opacity(0.08, "#FFFFFF"))))
+        self.zonas["usuario"] = tarjeta_usuario
 
         return ft.Column([
             cabecera,
@@ -116,6 +130,50 @@ class Shell:
             ft.Container(height=12),
             tarjeta_usuario,
         ], spacing=0, expand=True)
+
+    def _menu_ayuda(self):
+        app = self.app
+        self.item_automaticas = ft.PopupMenuItem(content="Mostrar la guía al entrar a cada vista por primera vez",
+                                                 checked=app.guia.automaticas(),
+                                                 on_click=accion(self._alternar_automaticas))
+        return ft.PopupMenuButton(
+            content=ft.Container(ft.Row([ft.Icon(ft.Icons.HELP_OUTLINE, size=15, color=Marca.acento_claro),
+                                         ft.Text("Ayuda", size=11.5, weight=ft.FontWeight.W_600,
+                                                 color=Marca.acento_claro)], spacing=5, tight=True),
+                                 padding=ft.Padding.symmetric(horizontal=8, vertical=3), border_radius=6),
+            tooltip="Guías de uso y atajos de teclado", menu_position=ft.PopupMenuPosition.OVER,
+            items=[
+                ft.PopupMenuItem(content="Guía de esta vista", icon=ft.Icons.TOUR_OUTLINED,
+                                 on_click=accion(self._guia_de_esta_vista)),
+                ft.PopupMenuItem(content="Recorrido por el programa", icon=ft.Icons.EXPLORE_OUTLINED,
+                                 on_click=accion(app.guia.iniciar, "general")),
+                ft.PopupMenuItem(content="Atajos de teclado", icon=ft.Icons.KEYBOARD_OUTLINED,
+                                 on_click=accion(self._atajos)),
+                ft.PopupMenuItem(),
+                self.item_automaticas,
+                ft.PopupMenuItem(content="Volver a mostrar todas las guías", icon=ft.Icons.RESTART_ALT,
+                                 on_click=accion(self._reiniciar_guias)),
+            ])
+
+    def _guia_de_esta_vista(self):
+        if not self.app.guia.iniciar(self.app.seccion):
+            self.app.aviso("Esta vista no tiene una guía.", tipo="info")
+
+    def _atajos(self):
+        from .guia import dialogo_atajos
+        dialogo_atajos(self.app)
+
+    def _alternar_automaticas(self):
+        valor = not self.app.guia.automaticas()
+        self.app.guia.fijar_automaticas(valor)
+        self.item_automaticas.checked = valor
+        self.app.aviso("Las guías se mostrarán al entrar por primera vez a cada vista." if valor else
+                       "Las guías ya no se mostrarán solas; las tienes aquí, en «Ayuda».", tipo="info")
+
+    def _reiniciar_guias(self):
+        self.app.guia.reiniciar()
+        self.item_automaticas.checked = True
+        self.app.guia.iniciar("general", automatica=True)
 
     def _item(self, clave, texto_, icono, icono_activo):
         indicador = ft.Container(width=3, height=20, border_radius=2, bgcolor=None)

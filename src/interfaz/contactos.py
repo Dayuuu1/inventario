@@ -185,11 +185,12 @@ class Clientes:
                            vacio=estilo.estado_vacio(ft.Icons.PEOPLE_OUTLINE, "Sin clientes",
                                                      "Registra a tus clientes frecuentes para venderles al crédito y "
                                                      "emitirles boletas o facturas."))
+        self.zonas = {}
         self.control = ft.Container(ft.Column([
-            estilo.encabezado("Clientes", self.subtitulo, [
-                boton("Nuevo cliente", ft.Icons.PERSON_ADD_ALT, accion(self._editar, None), "primario")]),
-            ft.Row([self.buscar, self.filtro], spacing=10),
-            self.tabla.control,
+            estilo.encabezado("Clientes", self.subtitulo, [estilo.zona(self.zonas, "acciones", boton(
+                "Nuevo cliente", ft.Icons.PERSON_ADD_ALT, accion(self._editar, None), "primario"))]),
+            estilo.zona(self.zonas, "filtros", ft.Row([self.buscar, self.filtro], spacing=10)),
+            estilo.zona(self.zonas, "tabla", self.tabla.control),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 
     def al_mostrar(self):
@@ -330,11 +331,12 @@ class Proveedores:
                                                      "compras y lo que les debes.",
                                                      [boton("Nuevo proveedor", ft.Icons.ADD, accion(self._editar, None),
                                                             "primario")]))
+        self.zonas = {}
         self.control = ft.Container(ft.Column([
-            estilo.encabezado("Proveedores", self.subtitulo, [
-                boton("Nuevo proveedor", ft.Icons.ADD, accion(self._editar, None), "primario")]),
-            ft.Row([self.buscar, self.filtro], spacing=10),
-            self.tabla.control,
+            estilo.encabezado("Proveedores", self.subtitulo, [estilo.zona(self.zonas, "acciones", boton(
+                "Nuevo proveedor", ft.Icons.ADD, accion(self._editar, None), "primario"))]),
+            estilo.zona(self.zonas, "filtros", ft.Row([self.buscar, self.filtro], spacing=10)),
+            estilo.zona(self.zonas, "tabla", self.tabla.control),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 
     def al_mostrar(self):

@@ -3,6 +3,7 @@
 - Primer arranque: asistente de configuración (rubro, negocio, impuestos y la cuenta de administrador).
 - Luego: pantalla de inicio de sesión; cada rol ve solo las secciones que le corresponden (config.PERMISOS).
 - La sesión se cierra sola tras el tiempo de inactividad configurado, salvo que haya una venta a medio hacer.
+- Guías de uso (guia.py): la primera vez, un recorrido por el programa y luego la guía de cada vista al abrirla.
 - Una vez al día se guarda una copia local de la base y, si se configuró, otra en una unidad externa.
 """
 
@@ -21,6 +22,7 @@ from nucleo.utils import abrir_con_sistema, ahora, dinero, escribir_atomico, fh_
 
 from . import estilo
 from .estilo import Marca, accion, actualizar, boton, secundario
+from .guia import Guia
 
 log = logging.getLogger("inventapro")
 
@@ -71,6 +73,7 @@ class App:
         estilo.al_error = self._error_inesperado
         self._pila = []                 # diálogos abiertos por la app (los avisos van aparte)
         self.selector = ft.FilePicker()
+        self.guia = Guia(self)
         Marca.fijar(self.ajustes["color_primario"])
         page.title = self.titulo_ventana()
         page.padding = 0
@@ -138,6 +141,7 @@ class App:
 
     def mostrar_acceso(self):
         from .acceso import PantallaAcceso
+        self.guia.cerrar(marcar=False)
         self.vista = "acceso"
         self.shell = None
         self.raiz.content = PantallaAcceso(self).control
@@ -148,6 +152,7 @@ class App:
             self.mostrar_acceso()
             return
         from .shell import Shell
+        self.guia.cerrar(marcar=False)
         self.vista = "admin"
         self.shell = Shell(self)
         self.raiz.content = self.shell.control
@@ -173,6 +178,7 @@ class App:
         self.page.update()
         if hasattr(vista, "al_mostrar"):
             vista.al_mostrar()
+        self.guia.al_entrar(seccion)
 
     def _crear_seccion(self, clave):
         # Importaciones explícitas (nada de importación dinámica): PyInstaller solo empaqueta lo que ve importado.
@@ -231,10 +237,12 @@ class App:
         self._ultimo_uso = time.monotonic()
         self.evento("sesion.inicio", f"Rol: {config.ROLES[usuario['rol']][0]}")
         self.mostrar_admin(self.inicio())
+        self.guia.al_iniciar_sesion()
 
     def cerrar_sesion(self, motivo=""):
         if self.usuario:
             self.evento("sesion.fin", motivo)
+        self.guia.cerrar(marcar=False)
         self.usuario = None
         self.secciones = {}
         self.cerrar_dialogos()
@@ -345,6 +353,9 @@ class App:
     async def _tecla(self, e: ft.KeyboardEvent):
         self._actividad()
         if self.vista != "admin":
+            return
+        if self.guia.activa:                # la guía en pantalla se maneja con ← → y Esc
+            await self.guia.tecla(e)
             return
         if e.key == "F11":
             self.page.window.full_screen = not self.page.window.full_screen

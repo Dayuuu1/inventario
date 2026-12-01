@@ -32,10 +32,11 @@ class Inventario:
         self.acciones = ft.Row(spacing=8)
         self.cuerpo = ft.Container(expand=True)
         self.conteo_abierto = None
+        self.zonas = {}
         self.control = ft.Container(ft.Column([
-            estilo.encabezado("Inventario", self.subtitulo, [self.acciones]),
-            self.selector,
-            self.cuerpo,
+            estilo.encabezado("Inventario", self.subtitulo, [estilo.zona(self.zonas, "acciones", self.acciones)]),
+            ft.Row([estilo.zona(self.zonas, "selector", self.selector)]),
+            estilo.zona(self.zonas, "cuerpo", self.cuerpo),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
         self._preparar_vistas()
 

@@ -49,6 +49,10 @@ uno. Todo se guarda en el equipo (SQLite); para llevar los datos a otra PC se ex
 - **Ajustes**: negocio y marca (logo, color, tema claro/oscuro), moneda e impuesto (IGV incluido o agregado, 0 %
   para Amazonía/NRUS u otro país), comprobantes y series, almacenes, categorías y unidades, respaldos.
 - **Respaldos**: copia diaria local, copia diaria en USB/disco externo y respaldo cifrado (AES-256-GCM) para migrar.
+- **Guías de uso**: la primera vez que cada usuario entra, un recorrido por el programa explica para qué sirve cada
+  sección del menú; luego, al abrir cada vista por primera vez, su propia guía resalta sus componentes (buscar,
+  cobrar, filtros, tablas…) uno por uno. Se avanza con «Siguiente» o las flechas y Esc la cierra. Desde **Ayuda**,
+  en la barra de estado, se repiten cuando se quiera, se ven los atajos de teclado y se activan o desactivan.
 
 > Los comprobantes se numeran internamente. Para que una boleta o factura tenga validez tributaria debe emitirse
 > electrónicamente (SUNAT o un proveedor OSE/PSE); el texto de la leyenda se configura en Ajustes.
@@ -72,6 +76,8 @@ src/nucleo/                Motor sin interfaz
 src/interfaz/              Interfaz Flet: app, shell, acceso, bienvenida, panel, vender, ventas, caja, contactos
                            (clientes y proveedores), productos, inventario, compras, reportes, ajustes, estilo,
                            componentes, medios
+  guia.py                  Guías de uso: textos de cada paso y el resaltado (las vistas marcan sus partes con
+                           estilo.zona)
 src/assets/                Ícono (lo dibuja arte/generar_icono.py)
 tests/                     Pruebas del motor, de documentos y de la interfaz (pytest)
 scripts/datos_demo.py      Carpeta de datos de demostración (ferretería con 5 semanas de movimiento)
@@ -84,7 +90,7 @@ instalador/                Inno Setup (InventaPro.iss) e imágenes del asistente
 ```powershell
 uv venv .venv --python 3.12
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
-.venv\Scripts\python.exe -m pytest                 # 43 pruebas
+.venv\Scripts\python.exe -m pytest                 # 52 pruebas
 .venv\Scripts\flet.exe run src\main.py              # abre la app (datos reales en %LOCALAPPDATA%\InventaPro)
 ```
 

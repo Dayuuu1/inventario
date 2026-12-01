@@ -46,6 +46,7 @@ class Reportes:
                          on_click=accion(self._fijar_rango, k)) for k, t in RANGOS])
         self.bloque_periodo = ft.Column([estilo.etiqueta("Período"), rapidos,
                                          ft.Row([self.desde.control, self.hasta.control], spacing=8)], spacing=10)
+        self.zonas = {}
         configuracion = tarjeta(ft.Column([
             estilo.etiqueta("Tipo de reporte"), self.tipos,
             ft.Container(height=4), self.bloque_periodo,
@@ -55,13 +56,14 @@ class Reportes:
         ], spacing=10, scroll=ft.ScrollMode.AUTO), width=360)
         resultado = tarjeta(ft.Column([
             ft.Row([ft.Column([self.titulo, self.detalle], spacing=2, expand=True), self.cargando,
-                    *self.botones_exportar], spacing=8),
+                    estilo.zona(self.zonas, "exportar", ft.Row(self.botones_exportar, spacing=8))], spacing=8),
             self.vista,
         ], spacing=14, expand=True), expand=True)
         self.control = ft.Container(ft.Column([
             estilo.encabezado("Reportes", "Ventas, utilidad, inventario valorizado, kardex, compras y cuentas, listos "
                                           "para imprimir o enviar"),
-            ft.Row([configuracion, resultado], spacing=16, expand=True,
+            ft.Row([estilo.zona(self.zonas, "configuracion", configuracion),
+                    estilo.zona(self.zonas, "resultado", resultado)], spacing=16, expand=True,
                    vertical_alignment=ft.CrossAxisAlignment.STRETCH),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
         self._pintar_tipos()

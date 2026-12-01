@@ -5,7 +5,7 @@ import platform
 
 APP_NOMBRE = "InventaPro"
 APP_DESCRIPCION = "Inventario y punto de venta"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 EDITOR = "Dev_Dayuuu"
 
 # ── Rutas ──

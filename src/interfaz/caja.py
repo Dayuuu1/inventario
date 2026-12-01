@@ -60,9 +60,10 @@ class Caja:
                                al_tocar=self._detalle, alto_fila=44,
                                vacio=estilo.estado_vacio(ft.Icons.HISTORY, "Sin cierres", "Los cierres de caja "
                                                          "aparecerán aquí.", alto=160))
+        self.zonas = {}
         self.control = ft.Container(ft.Column([
-            estilo.encabezado("Caja", self.subtitulo, [self.acciones]),
-            self.contenido,
+            estilo.encabezado("Caja", self.subtitulo, [estilo.zona(self.zonas, "acciones", self.acciones)]),
+            estilo.zona(self.zonas, "contenido", self.contenido),
         ], spacing=16, expand=True), padding=ft.Padding.symmetric(horizontal=28, vertical=24), expand=True)
 
     def al_mostrar(self):

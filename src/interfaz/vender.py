@@ -43,14 +43,18 @@ class Vender:
         self.nota_grilla = secundario("", 11.5)
         self.boton_espera = boton("En espera", ft.Icons.PAUSE_CIRCLE_OUTLINE, accion(self._recuperar), tipo="secundario")
         self.subtitulo = secundario("", 13)
+        self.zonas = {}
+
+        def z(clave, control):
+            return estilo.zona(self.zonas, clave, control)
         izquierda = ft.Container(ft.Column([
-            estilo.encabezado("Punto de venta", self.subtitulo, [
+            estilo.encabezado("Punto de venta", self.subtitulo, [z("acciones", ft.Row([
                 self.boton_espera,
                 boton("Cotizar", ft.Icons.REQUEST_QUOTE_OUTLINED, tarea(self._cotizar),
-                      tooltip="PDF de cotización con los productos de la venta actual")]),
-            ft.Row([self.buscar], spacing=10),
-            self.categorias,
-            ft.Container(self.grilla, expand=True),
+                      tooltip="PDF de cotización con los productos de la venta actual")], spacing=8))]),
+            z("buscar", ft.Row([self.buscar], spacing=10)),
+            z("categorias", self.categorias),
+            z("grilla", ft.Container(self.grilla, expand=True)),
             self.nota_grilla,
         ], spacing=12, expand=True), padding=ft.Padding.only(left=24, right=16, top=20, bottom=10), expand=True)
 
@@ -69,20 +73,23 @@ class Vender:
                    alignment=ft.MainAxisAlignment.CENTER, spacing=10),
             height=54, border_radius=12, bgcolor=Marca.boton, ink=True, on_click=accion(self.cobrar))
         derecha = ft.Container(ft.Column([
-            ft.Row([ft.Text("Venta actual", size=17, weight=ft.FontWeight.W_700, expand=True), self.tipo_selector]),
-            self.cliente_caja,
+            z("tipo", ft.Row([ft.Text("Venta actual", size=17, weight=ft.FontWeight.W_700, expand=True),
+                              self.tipo_selector])),
+            z("cliente", self.cliente_caja),
             self.aviso_caja,
-            ft.Container(self.lista, expand=True, border_radius=10, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-                         padding=ft.Padding.symmetric(horizontal=4, vertical=2)),
-            self.totales,
-            ft.Row([ft.Text("TOTAL", size=15, weight=ft.FontWeight.W_700, expand=True), self.total_texto]),
-            self.boton_cobrar,
-            ft.Row([boton("Descuento", ft.Icons.DISCOUNT_OUTLINED, accion(self._descuento_global), "fantasma",
+            z("lista", ft.Container(self.lista, expand=True, border_radius=10, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                                    padding=ft.Padding.symmetric(horizontal=4, vertical=2))),
+            z("total", ft.Column([
+                self.totales,
+                ft.Row([ft.Text("TOTAL", size=15, weight=ft.FontWeight.W_700, expand=True), self.total_texto]),
+            ], spacing=10)),
+            z("cobrar", self.boton_cobrar),
+            z("opciones", ft.Row([boton("Descuento", ft.Icons.DISCOUNT_OUTLINED, accion(self._descuento_global), "fantasma",
                           tooltip="Descuento a toda la venta (F6)"),
                     ft.Container(expand=True),
                     boton("En espera", ft.Icons.PAUSE_CIRCLE_OUTLINE, accion(self._poner_en_espera), "fantasma",
                           tooltip="Guardar la venta para atender a otro cliente (F8)"),
-                    boton("Vaciar", ft.Icons.DELETE_SWEEP_OUTLINED, accion(self._vaciar), "fantasma")], spacing=0),
+                    boton("Vaciar", ft.Icons.DELETE_SWEEP_OUTLINED, accion(self._vaciar), "fantasma")], spacing=0)),
         ], spacing=10, expand=True), width=440, bgcolor=ft.Colors.SURFACE,
             padding=ft.Padding.only(left=18, right=18, top=20, bottom=12),
             border=ft.Border(left=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)))
@@ -108,6 +115,9 @@ class Vender:
         self._pintar_categorias()
         self.pintar_productos()
         self.pintar_venta()
+
+    async def enfocar(self):
+        await self._enfocar()
 
     async def _enfocar(self):
         try:
@@ -215,6 +225,8 @@ class Vender:
         return tarjeta
 
     async def _enter(self, _=None):
+        if self.app.guia.activa:     # un Enter durante la guía no cobra ni agrega nada
+            return
         texto_ = (self.buscar.value or "").strip()
         if not texto_:
             if self.carrito:
