@@ -6,14 +6,15 @@ código y un Enter: se agrega solo.
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import flet as ft
 
-from nucleo import config, documentos, ventas
+from nucleo import config, documentos, rubros, sunat, ventas
 from nucleo.utils import cantidad, coincide, numero, plural, redondear
 
 from . import estilo
+from .electronicos import estado_envio
 from .estilo import Marca, accion, actualizar, boton, campo, con_evento, secundario, tarea
 
 MAX_TARJETAS = 60
@@ -59,8 +60,12 @@ class Vender:
         ], spacing=12, expand=True), padding=ft.Padding.only(left=24, right=16, top=20, bottom=10), expand=True)
 
         # Panel de la venta
-        self.tipo_selector = estilo.segmentos([(k, v.split(" ")[0]) for k, v in config.COMPROBANTES.items()],
-                                              self.tipo, self._cambiar_tipo)
+        tipos = [(k, v.split(" ")[0]) for k, v in config.COMPROBANTES.items()
+                 if not (k == "factura" and app.ajustes.get("sunat_activo") and app.ajustes.get("sunat_regimen") == "nrus")]
+        if self.tipo not in dict(tipos):
+            self.tipo = "boleta"
+        self.tipo_selector = estilo.segmentos(tipos, self.tipo, self._cambiar_tipo)
+        self.sunat_chip = ft.Container()
         self.cliente_caja = ft.Container()
         self.aviso_caja = ft.Container()
         self.lista = ft.ListView(spacing=0, expand=True)
@@ -73,8 +78,9 @@ class Vender:
                    alignment=ft.MainAxisAlignment.CENTER, spacing=10),
             height=54, border_radius=12, bgcolor=Marca.boton, ink=True, on_click=accion(self.cobrar))
         derecha = ft.Container(ft.Column([
-            z("tipo", ft.Row([ft.Text("Venta actual", size=17, weight=ft.FontWeight.W_700, expand=True),
-                              self.tipo_selector])),
+            z("tipo", ft.Row([ft.Column([ft.Text("Venta actual", size=17, weight=ft.FontWeight.W_700),
+                                         self.sunat_chip], spacing=3, tight=True, expand=True),
+                              self.tipo_selector], vertical_alignment=ft.CrossAxisAlignment.CENTER)),
             z("cliente", self.cliente_caja),
             self.aviso_caja,
             z("lista", ft.Container(self.lista, expand=True, border_radius=10, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
@@ -105,6 +111,12 @@ class Vender:
     def recargar(self):
         self.almacen_id = self.db.almacen_de_venta()
         self.productos = self.db.productos(activos=True, almacen_id=self.almacen_id)
+        self.modulos = config.modulos_activos(self.app.ajustes)
+        if "variantes" in self.modulos:       # el modelo muestra el stock de todas sus tallas y colores
+            stock = rubros.stock_de_modelos(self.db)
+            for p in self.productos:
+                if p["tipo"] == "modelo":
+                    p["stock"], p["variantes"] = stock.get(p["id"], (0, 0))
         cliente = self.db.cliente(self.cliente["id"]) if self.cliente else None
         self.cliente = cliente if cliente and cliente["activo"] else self.db.cliente(config.CLIENTE_VARIOS)
         almacen = self.db.almacen(self.almacen_id)
@@ -157,10 +169,14 @@ class Vender:
         texto_ = (self.buscar.value or "").strip()
         texto_ = re.sub(r"^\d+(?:[.,]\d+)?\s*[*xX]\s*", "", texto_)
         resultado = []
+        con_variantes = "variantes" in getattr(self, "modulos", [])
         for p in self.productos:
             if self.categoria and p["categoria_id"] != self.categoria:
                 continue
-            if texto_ and not coincide(texto_, p["nombre"], p["codigo"], p["barras"], p["marca"], p["categoria"]):
+            if con_variantes and not texto_ and p.get("modelo_id"):
+                continue        # sin búsqueda, las tallas y colores se eligen desde su modelo
+            if texto_ and not coincide(texto_, p["nombre"], p["codigo"], p["barras"], p["marca"], p["categoria"],
+                                       rubros.texto_busqueda(p)):
                 continue
             resultado.append(p)
         return resultado
@@ -198,13 +214,16 @@ class Vender:
         moneda = self.app.moneda
         if p["tipo"] == "servicio":
             insignia = estilo.insignia("Servicio", estilo.CIAN, tam=10.5)
+        elif p["tipo"] == "modelo":
+            insignia = estilo.insignia(f"{cantidad(p['stock'])} u. · {p.get('variantes', 0)} var.",
+                                       estilo.VIOLETA if p["stock"] > EPS else estilo.ROJO, tam=10.5)
         elif p["stock"] <= EPS:
             insignia = estilo.insignia("Agotado", estilo.ROJO, tam=10.5)
         elif p["stock_min"] and p["stock"] <= p["stock_min"]:
             insignia = estilo.insignia(f"{cantidad(p['stock'])} {p['unidad']}", estilo.AMBAR, tam=10.5)
         else:
             insignia = estilo.insignia(f"{cantidad(p['stock'])} {p['unidad']}", estilo.GRIS, tam=10.5)
-        agotado = p["tipo"] == "producto" and p["stock"] <= EPS and not self._permitir_negativo()
+        agotado = p["tipo"] in ("producto", "modelo") and p["stock"] <= EPS and not self._permitir_negativo()
         color = p["color"] or Marca.primario
         tarjeta = ft.Container(ft.Column([
             ft.Row([estilo.miniatura(p["nombre"], self._imagen(p), color, 42), ft.Container(expand=True), insignia],
@@ -267,6 +286,23 @@ class Vender:
         return True
 
     def agregar(self, producto, presentacion=None, cuantos=1.0):
+        """Agrega al carrito. Un modelo abre la matriz de tallas y colores; un equipo con serie pide su IMEI; un
+        medicamento con receta lo avisa."""
+        producto = next((p for p in self.productos if p["id"] == producto["id"]), producto)
+        ajustes = self.app.ajustes
+        if producto.get("tipo") == "modelo":
+            self._elegir_variante(producto)
+            return
+        if rubros.requiere_receta(producto, ajustes) and not any(l["producto_id"] == producto["id"]
+                                                                  for l in self.carrito):
+            self.app.aviso(f"{producto['nombre']} requiere receta médica: pídela al cliente", tipo="aviso",
+                           duracion=5000)
+        if rubros.requiere_serie(producto, ajustes) and not presentacion:
+            self._pedir_serie(producto)
+            return
+        self._agregar(producto, presentacion, cuantos)
+
+    def _agregar(self, producto, presentacion=None, cuantos=1.0, serie=None):
         producto = next((p for p in self.productos if p["id"] == producto["id"]), producto)
         presentacion_id = presentacion["id"] if presentacion else None
         factor = float(presentacion["factor"]) if presentacion else 1.0
@@ -277,6 +313,8 @@ class Vender:
             return
         if linea:
             linea["cantidad"] = nueva
+            if serie:
+                linea.setdefault("series", []).append(serie)
             self._precio_automatico(linea)
             self.carrito.remove(linea)
             self.carrito.insert(0, linea)
@@ -286,7 +324,8 @@ class Vender:
                      "descripcion": producto["nombre"] + (f" ({presentacion['nombre']})" if presentacion else ""),
                      "unidad": presentacion["nombre"] if presentacion else producto["unidad"], "factor": factor,
                      "cantidad": nueva, "precio": 0.0, "descuento": 0.0, "impuesto": producto["impuesto"],
-                     "manual": False, "decimales": decimales, "presentacion": presentacion}
+                     "manual": False, "decimales": decimales, "presentacion": presentacion,
+                     "series": [serie] if serie else []}
             self._precio_automatico(linea)
             self.carrito.insert(0, linea)
         self.pintar_venta()
@@ -295,8 +334,91 @@ class Vender:
         if not linea["manual"]:
             linea["precio"] = ventas.precio_para(linea["producto"], linea["cantidad"] * linea["factor"],
                                                  linea["presentacion"])
+            lista = self.cliente.get("lista_id") if "listas" in config.modulos_activos(self.app.ajustes) else None
+            if lista:      # la lista de precios del cliente (distribuidora)
+                linea["precio"] = rubros.precio_en_lista(self.db, lista, linea["producto"], linea["precio"],
+                                                         {} if linea["presentacion"] else None)
+
+    # ── Tallas, series ──
+
+    def _elegir_variante(self, modelo):
+        """Matriz talla × color con el stock de cada combinación; tocar una celda la agrega."""
+        app = self.app
+        tallas, colores, celdas = rubros.matriz(self.db, modelo["id"])
+        if not celdas:
+            app.aviso("Este modelo aún no tiene tallas y colores: créalos en su ficha (Productos)", tipo="aviso")
+            return
+        stock = {p["id"]: p["stock"] for p in self.productos}
+
+        def elegir(variante):
+            app.cerrar_dialogo()
+            self.agregar(variante)
+
+        filas = [ft.Row([ft.Container(width=110)] + [ft.Container(ft.Text(t, size=13, weight=ft.FontWeight.W_700),
+                                                                  width=74, alignment=ft.Alignment.CENTER)
+                                                     for t in tallas], spacing=6)]
+        for color in colores:
+            celdas_fila = [ft.Container(ft.Text(color or "—", size=13, weight=ft.FontWeight.W_600), width=110)]
+            for talla in tallas:
+                v = celdas.get((talla, color))
+                if not v:
+                    celdas_fila.append(ft.Container(width=74))
+                    continue
+                cuanto = stock.get(v["id"], v["stock"])
+                hay = cuanto > EPS or self._permitir_negativo()
+                celdas_fila.append(ft.Container(
+                    ft.Column([ft.Text(cantidad(cuanto), size=16, weight=ft.FontWeight.W_800,
+                                       color=estilo.VERDE if cuanto > EPS else estilo.ROJO),
+                               ft.Text("en stock" if cuanto > EPS else "agotado", size=9.5,
+                                       color=ft.Colors.ON_SURFACE_VARIANT)], spacing=0,
+                              horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    width=74, height=56, border_radius=10, alignment=ft.Alignment.CENTER, ink=hay,
+                    bgcolor=estilo.suave(estilo.VERDE if cuanto > EPS else estilo.ROJO, 0.08),
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT), opacity=1 if hay else 0.5,
+                    on_click=accion(elegir, v) if hay else None, tooltip=f"{v['nombre']} · {v['codigo']}"))
+            filas.append(ft.Row(celdas_fila, spacing=6))
+        app.dialogo(modelo["nombre"], ft.Column([
+            secundario(f"{app.dinero(modelo['precio'])} · toca la talla y el color", 12.5),
+            ft.Column(filas, spacing=6, scroll=ft.ScrollMode.AUTO)], tight=True, spacing=12), [
+            boton("Cerrar", on_click=accion(app.cerrar_dialogo), tipo="fantasma")],
+            ancho=min(860, 150 + 80 * len(tallas)), icono=ft.Icons.CHECKROOM)
+
+    def _pedir_serie(self, producto):
+        """Número de serie o IMEI (se puede escanear) antes de agregar el equipo."""
+        app = self.app
+        serie = campo("Número de serie o IMEI", autofocus=True, max_length=40, icono=ft.Icons.QR_CODE_SCANNER)
+        en_carrito = [s.upper() for l in self.carrito for s in l.get("series") or []]
+
+        async def aceptar(_=None):
+            valor = (serie.value or "").strip()
+            if len(valor) < 3:
+                serie.error = "Escribe o escanea el número"
+            elif valor.upper() in en_carrito:
+                serie.error = "Ya está en esta venta"
+            elif (vendida := rubros.serie_vendida(self.db, valor, producto["id"])):
+                serie.error = f"Ya se vendió en {vendida}"
+            else:
+                app.cerrar_dialogo()
+                self._agregar(producto, serie=valor)
+                self.app.page.run_task(self._enfocar)
+                return
+            actualizar(serie)
+
+        serie.on_submit = tarea(aceptar)
+        meses = int(rubros.atributos(producto).get("garantia_meses") or 0)
+        app.dialogo(producto["nombre"], ft.Column([
+            secundario("Escanea o escribe la serie del equipo: queda en el comprobante y sirve para su garantía"
+                       + (f" ({meses} meses)." if meses else "."), 12.5), serie], tight=True, spacing=12), [
+            boton("Cancelar", on_click=accion(app.cerrar_dialogo), tipo="fantasma"),
+            boton("Agregar", ft.Icons.CHECK, tarea(aceptar), "primario")], ancho=460,
+            icono=ft.Icons.QR_CODE_SCANNER)
 
     def _cambiar_cantidad(self, linea, delta):
+        if linea.get("series"):          # cada unidad lleva su serie: sumar pide otra, restar quita la última
+            if delta > 0:
+                self._pedir_serie(linea["producto"])
+                return
+            linea["series"].pop()
         nueva = redondear(linea["cantidad"] + delta, 3)
         if nueva <= 0:
             self.carrito.remove(linea)
@@ -333,8 +455,24 @@ class Vender:
         self.pintar_venta()
 
     def totales_actuales(self):
-        return ventas.calcular(self.carrito, self.descuento, self.app.ajustes.get("impuesto_pct"),
+        monto = self.app.ajustes.get("icbper_monto")
+        items = [dict(l, icbper=ventas.icbper_linea(l["cantidad"], l["factor"], l["producto"].get("icbper"), monto))
+                 for l in self.carrito]
+        return ventas.calcular(items, self.descuento, ventas.tasa_venta(self.app.ajustes),
                                self.app.ajustes.get("precios_incluyen_impuesto"))
+
+    def _pintar_sunat(self):
+        """Indica si el comprobante elegido sale como electrónico (y si es en modo de prueba)."""
+        ajustes = self.app.ajustes
+        if sunat.es_electronico(self.tipo, ajustes):
+            prueba = ajustes.get("sunat_proveedor") == "prueba"
+            self.sunat_chip.content = estilo.insignia("Electrónica · modo de prueba" if prueba else "Electrónica · SUNAT",
+                                                      estilo.AMBAR if prueba else estilo.VERDE,
+                                                      ft.Icons.SCIENCE_OUTLINED if prueba else ft.Icons.VERIFIED_OUTLINED,
+                                                      tam=10.5)
+        else:
+            self.sunat_chip.content = None
+        actualizar(self.sunat_chip)
 
     def pintar_venta(self):
         moneda = self.app.moneda
@@ -346,6 +484,8 @@ class Vender:
             detalle = f"{moneda} {linea['precio']:,.2f} / {linea['unidad']}"
             if linea["descuento"]:
                 detalle += f" · desc. {linea['descuento']:,.2f}"
+            if linea.get("series"):
+                detalle += " · S/N " + ", ".join(linea["series"])
             if linea["producto"].get("precio_mayor") and not linea["manual"] and not linea["presentacion"] and \
                     linea["precio"] == linea["producto"]["precio_mayor"]:
                 detalle += " · por mayor"
@@ -378,13 +518,16 @@ class Vender:
                 alignment=ft.Alignment.CENTER)]
         self.lista.controls = filas
         t = self.totales_actuales()
-        pct = float(self.app.ajustes.get("impuesto_pct") or 0)
+        pct = ventas.tasa_venta(self.app.ajustes)
         lineas = [("Subtotal", t["subtotal"], None)]
         if t["descuento"]:
             lineas.append(("Descuento", -t["descuento"], estilo.ROJO))
         if pct and self.carrito:
             lineas.append((f"Op. gravada · {self.app.ajustes.get('impuesto_nombre') or 'IGV'} {pct:g} %",
                            f"{t['gravado']:,.2f} + {t['impuesto']:,.2f}", None))
+        if t["icbper"]:
+            lineas.append(("Impuesto a las bolsas (ICBPER)", t["icbper"], None))
+        self._pintar_sunat()
         self.totales.controls = [ft.Row([secundario(e, 12.5, expand=True),
                                          ft.Text(v if isinstance(v, str) else f"{moneda} {v:,.2f}", size=13,
                                                  color=c, weight=ft.FontWeight.W_600)]) for e, v, c in lineas]
@@ -403,6 +546,10 @@ class Vender:
             f"{config.TIPOS_DOC_CLIENTE.get(c['tipo_doc'], 'Doc.')} {c['num_doc']}".strip()
         if not varios and c["saldo"] > 0.004:
             detalle += f" · debe {self.app.dinero(c['saldo'])}"
+        if c.get("lista_id") and "listas" in config.modulos_activos(self.app.ajustes):
+            nombre = self.db._valor("SELECT nombre FROM listas_precio WHERE id = ? AND activo = 1", (c["lista_id"],))
+            if nombre:
+                detalle += f" · lista {nombre}"
         self.cliente_caja.content = ft.Container(ft.Row([
             estilo.avatar(c["nombre"], tam=36, color=estilo.GRIS if varios else None),
             ft.Column([ft.Text(c["nombre"], size=13.5, weight=ft.FontWeight.W_600, max_lines=1,
@@ -436,6 +583,7 @@ class Vender:
 
     def _cambiar_tipo(self, e):
         self.tipo = e.control.selected[0]
+        self._pintar_sunat()
         if self.tipo == "factura" and self.cliente["tipo_doc"] != "RUC":
             self.app.aviso("La factura necesita un cliente con RUC: elígelo o regístralo.", tipo="info")
             self._buscar_cliente()
@@ -565,40 +713,7 @@ class Vender:
     # ── Cliente ──
 
     def _buscar_cliente(self):
-        app = self.app
-        clientes = self.db.clientes(activos=True)
-        lista = ft.ListView(spacing=0, height=340)
-        buscar = campo(None, pista="Nombre, DNI o RUC", icono=ft.Icons.SEARCH, autofocus=True)
-
-        def pintar(_=None):
-            texto_ = buscar.value or ""
-            filas = []
-            for c in clientes:
-                if texto_ and not coincide(texto_, c["nombre"], c["num_doc"], c["telefono"]):
-                    continue
-                detalle = f"{config.TIPOS_DOC_CLIENTE.get(c['tipo_doc'], '')} {c['num_doc']}".strip() or "Sin documento"
-                if c["saldo"] > 0.004:
-                    detalle += f" · debe {app.dinero(c['saldo'])}"
-                filas.append(ft.Container(estilo.celda_persona(c["nombre"], detalle, 34),
-                                          padding=ft.Padding.symmetric(horizontal=8, vertical=8), border_radius=8,
-                                          ink=True, on_click=accion(self._elegir_cliente, c)))
-                if len(filas) >= 80:
-                    break
-            lista.controls = filas or [secundario("No hay clientes que coincidan.", 12.5)]
-            actualizar(lista)
-
-        async def enter(_=None):
-            visibles = [c for c in clientes if coincide(buscar.value or "", c["nombre"], c["num_doc"], c["telefono"])]
-            if len(visibles) == 1:
-                self._elegir_cliente(visibles[0])
-
-        buscar.on_change = con_evento(pintar)
-        buscar.on_submit = tarea(enter)
-        pintar()
-        app.dialogo("Elegir cliente", ft.Column([buscar, lista], tight=True, spacing=10), [
-            boton("Nuevo cliente", ft.Icons.PERSON_ADD_ALT, accion(self._nuevo_cliente_desde_busqueda)),
-            boton("Cerrar", on_click=accion(app.cerrar_dialogo), tipo="fantasma")], ancho=480,
-            icono=ft.Icons.PEOPLE_OUTLINE)
+        elegir_cliente(self.app, self._elegir_cliente_id)
 
     def _elegir_cliente(self, cliente):
         self.app.cerrar_dialogo()
@@ -606,6 +721,10 @@ class Vender:
 
     def _elegir_cliente_id(self, cliente_id):
         self.cliente = self.db.cliente(cliente_id)
+        if self.carrito:              # otra lista de precios: se recalculan los precios automáticos
+            for linea in self.carrito:
+                self._precio_automatico(linea)
+            self.pintar_venta()
         self._pintar_cliente()
         self.app.page.run_task(self._enfocar)
 
@@ -695,42 +814,27 @@ class Vender:
             app.aviso("La factura necesita un cliente con RUC", tipo="aviso")
             self._buscar_cliente()
             return
+        if sunat.es_electronico(self.tipo, app.ajustes):
+            try:   # las reglas de SUNAT antes de cobrar (la fecha de pago del crédito se pide en el cobro)
+                sunat.validar_venta(self.tipo, self.cliente, self.totales_actuales()["total"], 0, None, app.ajustes)
+            except ValueError as e:
+                app.aviso(str(e), tipo="aviso", duracion=7000)
+                if "cliente" in str(e).lower():
+                    self._buscar_cliente()
+                return
         DialogoCobro(self, caja).abrir()
 
-    def venta_registrada(self, venta_id):
-        app = self.app
-        venta = ventas.obtener(self.db, venta_id)
-        app.evento("venta.registrar", f"{venta['documento']} · {venta['total']:.2f}")
+    def venta_registrada(self, venta_id, propina=0.0):
         self._reiniciar()
         self.recargar()
-        app.actualizar_estado()
-        app.invalidar("panel", "ventas", "caja", "productos", "inventario", "clientes")
-        if app.ajustes.get("ticket_abrir"):
-            self._imprimir(venta)
-        vuelto = ft.Column([
-            secundario("Vuelto", 14),
-            ft.Text(app.dinero(venta["vuelto"]), size=40, weight=ft.FontWeight.W_800, color=estilo.VERDE),
-        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=0) if venta["vuelto"] else ft.Container()
-        saldo = estilo.aviso_caja(f"Quedó un saldo de {app.dinero(venta['saldo'])} en la cuenta de "
-                                  f"{venta['cliente']}.", estilo.AMBAR, ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED) \
-            if venta["saldo"] > 0.004 else ft.Container()
-        nueva = boton("Nueva venta", ft.Icons.ADD_SHOPPING_CART, accion(self._cerrar_exito), "primario")
-        nueva.autofocus = True
-        app.dialogo(f"Venta registrada · {venta['documento']}", ft.Column([
-            ft.Text(f"Total cobrado: {app.dinero(venta['total'])}", size=16, weight=ft.FontWeight.W_600,
-                    text_align=ft.TextAlign.CENTER),
-            vuelto, saldo,
-        ], tight=True, spacing=10, horizontal_alignment=ft.CrossAxisAlignment.CENTER), [
-            boton("Imprimir comprobante", ft.Icons.PRINT_OUTLINED, accion(self._imprimir, venta)),
-            nueva], ancho=420, icono=ft.Icons.CHECK_CIRCLE, color_icono=estilo.VERDE)
+        mostrar_venta_registrada(self.app, venta_id, self._cerrar_exito)
 
     def _cerrar_exito(self):
         self.app.cerrar_dialogo()
         self.app.page.run_task(self._enfocar)
 
     def _imprimir(self, venta):
-        datos = documentos.comprobante(venta, self.app.ajustes, self.app.logo())
-        self.app.abrir_pdf(datos, venta["documento"])
+        self.app.imprimir_venta(venta)
 
     # ── Teclado ──
 
@@ -751,6 +855,95 @@ class Vender:
             self.buscar.value = ""
             actualizar(self.buscar)
             self.pintar_productos()
+
+
+def elegir_cliente(app, al_elegir_id):
+    """Diálogo para buscar un cliente por nombre, DNI o RUC (o registrar uno nuevo). Llama a `al_elegir_id(id)`."""
+    from .contactos import FichaCliente
+    clientes = app.db.clientes(activos=True)
+    lista = ft.ListView(spacing=0, height=340)
+    buscar = campo(None, pista="Nombre, DNI o RUC", icono=ft.Icons.SEARCH, autofocus=True)
+
+    def elegido(cliente):
+        app.cerrar_dialogo()
+        al_elegir_id(cliente["id"])
+
+    def pintar(_=None):
+        texto_ = buscar.value or ""
+        filas = []
+        for c in clientes:
+            if texto_ and not coincide(texto_, c["nombre"], c["num_doc"], c["telefono"]):
+                continue
+            detalle = f"{config.TIPOS_DOC_CLIENTE.get(c['tipo_doc'], '')} {c['num_doc']}".strip() or "Sin documento"
+            if c["saldo"] > 0.004:
+                detalle += f" · debe {app.dinero(c['saldo'])}"
+            filas.append(ft.Container(estilo.celda_persona(c["nombre"], detalle, 34),
+                                      padding=ft.Padding.symmetric(horizontal=8, vertical=8), border_radius=8,
+                                      ink=True, on_click=accion(elegido, c)))
+            if len(filas) >= 80:
+                break
+        lista.controls = filas or [secundario("No hay clientes que coincidan.", 12.5)]
+        actualizar(lista)
+
+    async def enter(_=None):
+        visibles = [c for c in clientes if coincide(buscar.value or "", c["nombre"], c["num_doc"], c["telefono"])]
+        if len(visibles) == 1:
+            elegido(visibles[0])
+
+    def nuevo():
+        app.cerrar_dialogo()
+        FichaCliente(app, None, al_guardar=al_elegir_id).abrir()
+
+    buscar.on_change = con_evento(pintar)
+    buscar.on_submit = tarea(enter)
+    pintar()
+    app.dialogo("Elegir cliente", ft.Column([buscar, lista], tight=True, spacing=10), [
+        boton("Nuevo cliente", ft.Icons.PERSON_ADD_ALT, accion(nuevo)),
+        boton("Cerrar", on_click=accion(app.cerrar_dialogo), tipo="fantasma")], ancho=480,
+        icono=ft.Icons.PEOPLE_OUTLINE)
+
+
+def mostrar_venta_registrada(app, venta_id, al_cerrar, texto_cerrar="Nueva venta", propina=0.0):
+    """Confirmación de una venta: total, vuelto y saldo; si es electrónica la envía a SUNAT y la imprime con su QR
+    cuando responde el proveedor (si no, la imprime de inmediato según Ajustes)."""
+    venta = ventas.obtener(app.db, venta_id)
+    app.evento("venta.registrar", f"{venta['documento']} · {venta['total']:.2f}")
+    app.actualizar_estado()
+    app.invalidar("panel", "ventas", "caja", "productos", "inventario", "clientes", "electronicos")
+    fila = sunat.de_venta(app.db, venta_id)
+    estado_sunat = ft.Container()
+    if fila:   # comprobante electrónico: se envía ya y se imprime con su QR cuando responde el proveedor
+        estado_sunat.content = ft.Row([estilo.girando(16), secundario("Enviando a SUNAT…", 12.5)], spacing=10,
+                                      alignment=ft.MainAxisAlignment.CENTER)
+
+        def enviado(f):
+            estado_sunat.content = estado_envio(f, centrado=True)
+            actualizar(estado_sunat)
+            app.actualizar_estado()
+            if app.ajustes.get("ticket_abrir"):
+                app.imprimir_venta(ventas.obtener(app.db, venta_id))
+
+        app.en_segundo_plano(lambda: sunat.enviar(app.db, fila["id"], app.ajustes), enviado,
+                             lambda e: enviado(sunat.de_venta(app.db, venta_id)))
+    elif app.ajustes.get("ticket_abrir"):
+        app.imprimir_venta(venta)
+    vuelto = ft.Column([
+        secundario("Vuelto", 14),
+        ft.Text(app.dinero(venta["vuelto"]), size=40, weight=ft.FontWeight.W_800, color=estilo.VERDE),
+    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=0) if venta["vuelto"] else ft.Container()
+    saldo = estilo.aviso_caja(f"Quedó un saldo de {app.dinero(venta['saldo'])} en la cuenta de "
+                              f"{venta['cliente']}.", estilo.AMBAR, ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED) \
+        if venta["saldo"] > 0.004 else ft.Container()
+    nota_propina = secundario(f"Propina registrada en caja: {app.dinero(propina)}", 12.5) if propina else ft.Container()
+    seguir = boton(texto_cerrar, ft.Icons.ADD_SHOPPING_CART, accion(al_cerrar), "primario")
+    seguir.autofocus = True
+    app.dialogo(f"Venta registrada · {venta['documento']}", ft.Column([
+        ft.Text(f"Total cobrado: {app.dinero(venta['total'])}", size=16, weight=ft.FontWeight.W_600,
+                text_align=ft.TextAlign.CENTER),
+        vuelto, saldo, nota_propina, estado_sunat,
+    ], tight=True, spacing=10, horizontal_alignment=ft.CrossAxisAlignment.CENTER), [
+        boton("Imprimir comprobante", ft.Icons.PRINT_OUTLINED, accion(app.imprimir_venta, venta)),
+        seguir], ancho=420, icono=ft.Icons.CHECK_CIRCLE, color_icono=estilo.VERDE)
 
 
 class DialogoCobro:
@@ -776,7 +969,14 @@ class DialogoCobro:
         self.a_cuenta = estilo.campo_numero(f"Pago a cuenta en efectivo ({moneda}, opcional)", None, 2,
                                             on_submit=tarea(self._confirmar))
         self.info_credito = secundario("", 12.5)
+        self.vence = estilo.SelectorFecha(lambda: self.app.page, (datetime.now() + timedelta(days=30)).date(),
+                                          etiqueta_="Fecha de pago del saldo", ancho=200)
         self.notas = campo("Nota en el comprobante (opcional)", max_length=200)
+        sugerida = getattr(vender, "propina_sugerida", None)
+        self.propina = estilo.campo_numero(f"Propina en efectivo ({moneda}, opcional)", None, 2,
+                                           hint_text=f"Sugerida: {sugerida:,.2f}" if sugerida else None,
+                                           helper="Entra a la caja como ingreso, aparte del comprobante") \
+            if sugerida is not None else None
         self.error = ft.Text("", size=12.5, color=estilo.ROJO, visible=False)
         self.cuerpo = ft.Column(spacing=12, tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         self.confirmar_boton = boton("Confirmar venta", ft.Icons.CHECK, tarea(self._confirmar), "primario", alto=42)
@@ -828,10 +1028,11 @@ class DialogoCobro:
                 limite = cliente["limite_credito"]
                 self.info_credito.value = (f"{cliente['nombre']} debe {self.app.dinero(cliente['saldo'])}" +
                                            (f" · límite {self.app.dinero(limite)}" if limite else " · sin límite"))
-                controles = [self.info_credito, self.a_cuenta]
+                controles = [self.info_credito, ft.Row([self.a_cuenta, self.vence.control], spacing=10)]
+                self.a_cuenta.expand = True
         else:
             controles = [self.referencia]
-        self.cuerpo.controls = controles + [self.notas, self.error]
+        self.cuerpo.controls = controles + [c for c in (self.propina, self.notas, self.error) if c]
         actualizar(self.cuerpo)
 
     def _elegir_cliente(self):
@@ -878,22 +1079,30 @@ class DialogoCobro:
                 pagos.append({"metodo": "efectivo", "monto": cuenta, "recibido": cuenta})
         else:
             pagos.append({"metodo": self.metodo, "monto": self.total, "referencia": self.referencia.value or ""})
-        items = [{k: l[k] for k in ("producto_id", "descripcion", "unidad", "factor", "cantidad", "precio",
-                                     "descuento", "impuesto")} for l in v.carrito]
+        items = [dict({k: l[k] for k in ("producto_id", "descripcion", "unidad", "factor", "cantidad", "precio",
+                                          "descuento", "impuesto")}, series=l.get("series") or []) for l in v.carrito]
         self.confirmar_boton.disabled = True
         actualizar(self.confirmar_boton)
         try:
             venta_id = ventas.registrar_venta(
                 app.db, items, pagos, cliente_id=v.cliente["id"], tipo=v.tipo, usuario=app.usuario["usuario"],
                 almacen_id=v.almacen_id, caja_id=self.caja["id"] if self.caja else None, descuento=v.descuento,
-                notas=(self.notas.value or "").strip(), ajustes=app.ajustes)
+                notas=(self.notas.value or "").strip(), ajustes=app.ajustes,
+                vence=self.vence.valor if self.metodo == "credito" else None)
         except ValueError as e:
             self.confirmar_boton.disabled = False
             actualizar(self.confirmar_boton)
             self._error(str(e))
             return
         app.cerrar_dialogo()
-        v.venta_registrada(venta_id)
+        propina = max(0.0, numero(self.propina.value, 0) or 0) if self.propina else 0.0
+        if propina and self.caja:
+            ventas.movimiento_caja(app.db, self.caja["id"], "ingreso", "Propina", propina, app.usuario["usuario"],
+                                   detalle=f"Venta {ventas.obtener(app.db, venta_id)['documento']}")
+        if propina:
+            v.venta_registrada(venta_id, propina)
+        else:
+            v.venta_registrada(venta_id)
 
     def _error(self, texto_):
         self.error.value, self.error.visible = texto_, True

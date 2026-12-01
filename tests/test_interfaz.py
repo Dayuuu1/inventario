@@ -348,6 +348,8 @@ def test_reportes_y_ajustes(app):
         assert rep.reporte is not None and rep.reporte.tipo == clave
     app.ir("ajustes")
     from interfaz.ajustes import APARTADOS
+    app.db._ejecutar("INSERT INTO bitacora (fecha, usuario, accion, detalle, terminal) VALUES "
+                     "('2026-12-01 10:00:00', 'admin', 'venta', 'desde otra caja', 'CAJA-2')")
     ajustes = app.secciones["ajustes"]
     for clave, _, _ in APARTADOS:
         ajustes.mostrar(clave)
@@ -367,7 +369,9 @@ def test_cada_rol_ve_lo_suyo(app, db, rol):
     assert app.seccion == ("vender" if rol == "cajero" else "panel")
     for clave in config.SECCIONES_TODAS:
         app.ir(clave)
-        assert app.seccion == clave if clave in config.PERMISOS[rol] else app.seccion != clave
+        modulo = config.seccion_de_modulo(clave)
+        visible = clave in config.PERMISOS[rol] and (modulo is None or modulo in config.modulos_activos(app.ajustes))
+        assert app.seccion == clave if visible else app.seccion != clave, clave
     if rol == "cajero":
         assert not app.puede("ver_costos") and not app.puede("anular")
 
@@ -431,9 +435,18 @@ def _foto(raiz):
     return foto
 
 
-def test_cada_vista_tiene_su_guia_y_sus_zonas(app):
+def _con_restaurante(app, db):
+    """Activa todos los módulos (restaurante incluido, con sus mesas)."""
+    from nucleo import config, restaurante
+    db.guardar_ajustes(modulos=list(config.MODULOS))
+    restaurante.preparar(db)
+    app.aplicar_marca()
+
+
+def test_cada_vista_tiene_su_guia_y_sus_zonas(app, db):
     from interfaz.app import SECCIONES
     from interfaz.guia import GUIAS
+    _con_restaurante(app, db)
     for clave, *_ in SECCIONES:
         app.ir(clave)
         vista = app.secciones[clave]
@@ -448,6 +461,7 @@ def test_cada_vista_tiene_su_guia_y_sus_zonas(app):
 def test_la_guia_resalta_y_deja_todo_como_estaba(app, db):
     from interfaz.app import SECCIONES
     from interfaz.guia import ATENUADO
+    _con_restaurante(app, db)
     for clave, *_ in SECCIONES:
         app.ir(clave)
         antes = _foto(app.raiz)
@@ -526,3 +540,342 @@ def test_el_cajero_solo_ve_lo_suyo_en_el_recorrido(app, db):
     assert "menu:vender" in zonas and "menu:ajustes" not in zonas and "menu:reportes" not in zonas
     app.guia.cerrar()
     assert db.guias("caja1")["vistas"] == ["general"] and db.guias("admin")["vistas"] == []
+
+
+# ── Facturación electrónica e inicio de sesión ──
+
+def _activar_sunat(app, db, **extra):
+    from test_sunat import RUC_EMISOR
+    db.guardar_ajustes(empresa_ruc=RUC_EMISOR, sunat_activo=True, sunat_proveedor="prueba", ticket_abrir=True,
+                       **extra)
+    app.aplicar_marca()
+
+
+def test_boleta_electronica_desde_el_punto_de_venta(app, db, martillo, cliente):
+    from interfaz.vender import DialogoCobro
+    from nucleo import sunat
+    _activar_sunat(app, db)
+    assert "menu:electronicos" in app.shell.zonas and app.shell.sunat_chip.visible
+    app.ir("vender")
+    v = app.secciones["vender"]
+    app.cerrar_dialogos()
+    v.tipo = "boleta"
+    v.agregar(db.producto(martillo))
+    v.carrito[0].update(precio=750.0, manual=True)   # más de S/ 700: necesita al cliente identificado
+    v.cobrar()
+    assert any("DNI" in t for t in textos_avisos(app))
+    app.cerrar_dialogos()
+    v._elegir_cliente(db.cliente(cliente))
+    v.carrito[0].update(precio=28.0, manual=False)
+    v.pintar_venta()
+    assert v.sunat_chip.content is not None   # «Electrónica · modo de prueba»
+    cobro = DialogoCobro(v, app.caja())
+    cobro.abrir()
+    correr(app, cobro._confirmar())
+    assert not cobro.error.visible, cobro.error.value
+    venta = ventas.listar(db)[0]
+    fila = sunat.de_venta(db, venta["id"])
+    assert fila["estado"] == "aceptado" and fila["hash"]          # se envió al registrar (en segundo plano)
+    assert "aceptado" in app.shell.sunat_texto.value.lower() or "al día" in app.shell.sunat_texto.value
+    # Comprobantes SUNAT
+    app.ir("electronicos")
+    vista = app.secciones["electronicos"]
+    assert vista.lista and vista.lista[0]["documento"] == venta["documento"]
+    for filtro in ("por_enviar", "problemas", "aceptados", "bajas", "todos"):
+        vista.filtro.selected = [filtro]
+        vista.pintar()
+    vista.detalle(vista.lista[0])
+    assert ultimo_dialogo(app) is not None
+    app.cerrar_dialogos()
+    vista.enviar_todo()
+    # Detalle de la venta y anulación con nota de crédito
+    from interfaz.ventas import DetalleVenta
+    detalle = DetalleVenta(app, venta["id"])
+    detalle.abrir()
+    detalle._imprimir("a4")
+    detalle._imprimir("ticket")
+    detalle._anular()
+    dialogo = ultimo_dialogo(app)
+    assert "Anular" in dialogo.title.controls[1].value
+    descripcion = next(c for c in dialogo.content.content.controls if isinstance(c, ft.TextField))
+    descripcion.value = "El cliente devolvió el producto"
+    correr(app, dialogo.actions[-1].on_click())
+    assert ventas.obtener(db, venta["id"])["estado"] == "anulada"
+    nota = sunat.notas_de_venta(db, venta["id"])[0]
+    assert nota["documento"] == "BC01-000001" and nota["estado"] == "aceptado"
+    DetalleVenta(app, venta["id"]).abrir()      # muestra el bloque SUNAT con la nota de crédito
+
+
+def test_factura_al_credito_pide_la_fecha_de_pago(app, db, martillo):
+    from interfaz.vender import DialogoCobro
+    from test_sunat import RUC_CLIENTE
+    _activar_sunat(app, db)
+    empresa = db.guardar_cliente({"tipo_doc": "RUC", "num_doc": RUC_CLIENTE, "nombre": "Constructora S.A.C."})
+    app.ir("vender")
+    v = app.secciones["vender"]
+    app.cerrar_dialogos()
+    v._elegir_cliente(db.cliente(empresa))
+    v.tipo = "factura"
+    v.agregar(db.producto(martillo))
+    cobro = DialogoCobro(v, app.caja())
+    cobro.abrir()
+    cobro.metodo = "credito"
+    cobro._pintar()
+    correr(app, cobro._confirmar())
+    assert not cobro.error.visible, cobro.error.value
+    assert ventas.listar(db)[0]["vence"]
+
+
+def test_ajustes_de_facturacion_y_de_inicio_de_sesion(app, db):
+    app.ir("ajustes")
+    aj = app.secciones["ajustes"]
+    aj.mostrar("facturacion")
+    aj.mostrar("acceso")
+    from interfaz.acceso import vista_previa_fondo
+    for fondo in ("aurora", "imagen", "solido"):
+        assert vista_previa_fondo(app, fondo, 0.4) is not None
+
+
+def test_pantalla_de_inicio_animada(app, db):
+    from interfaz.acceso import PantallaAcceso
+    for fondo in ("aurora", "solido"):
+        db.guardar_ajustes(login_fondo=fondo, login_animaciones=fondo == "aurora")
+        app.recargar_ajustes()
+        app.cerrar_sesion()
+        pantalla = app.raiz.content and PantallaAcceso(app)
+        pantalla.usuario.value, pantalla.contrasena.value = "admin", "mala"
+        correr(app, pantalla._entrar())
+        assert pantalla.error.visible and app.usuario is None
+        pantalla.contrasena.value = "Clave2026"
+        correr(app, pantalla._entrar())
+        assert app.usuario and app.vista == "admin"
+    assert db.ajustes()["login_ultimo_usuario"] == "admin"
+    assert PantallaAcceso(app).usuario.value == "admin"     # recuerda el último usuario de este equipo
+
+
+# ── Restaurante ──
+
+def test_restaurante_de_la_mesa_a_la_caja(app, db, cliente):
+    from interfaz.restaurante import CuentaMesa, PedidoVista
+    from interfaz.vender import DialogoCobro
+    from nucleo import inventario, restaurante
+    _con_restaurante(app, db)
+    db.guardar_ajustes(restaurante_mozos=["Juan", "Rosa"], restaurante_imprimir_comandas=True)
+    app.recargar_ajustes()
+    lomo = inventario.crear_producto(db, {"codigo": "L1", "nombre": "Lomo saltado", "precio": 22, "tipo": "servicio",
+                                          "area": "cocina"})
+    jugo = inventario.crear_producto(db, {"codigo": "J9", "nombre": "Jugo", "precio": 6, "tipo": "servicio",
+                                          "area": "bar"})
+    assert "menu:mesas" in app.shell.zonas and "menu:cocina" in app.shell.zonas
+    app.ir("mesas")
+    mesas = app.secciones["mesas"]
+    assert len(mesas.grilla.controls) == 10
+    # Abrir la Mesa 1 desde su diálogo
+    primera = restaurante.mesas(db)[0]
+    mesas._abrir_mesa(primera)
+    correr(app, ultimo_dialogo(app).actions[-1].on_click())
+    vista = mesas.pedido_vista
+    assert isinstance(vista, PedidoVista) and mesas.control.content is vista.control
+    vista.agregar(db.producto(lomo))
+    vista.agregar(db.producto(lomo))
+    vista.agregar(db.producto(jugo))
+    assert vista.p["por_enviar"] == 2 and vista.p["total"] == 50
+    vista._editar_item(vista.p["items"][0])              # notas rápidas y cantidad
+    app.cerrar_dialogos()
+    vista.cobrar()                                       # con platos sin enviar no deja cobrar
+    assert any("sin enviar" in t for t in textos_avisos(app))
+    vista.enviar_a_cocina()
+    assert vista.p["por_enviar"] == 0
+    # Cocina
+    app.ir("cocina")
+    cocina = app.secciones["cocina"]
+    assert len(cocina.tablero.controls) == 2           # comanda de cocina y comanda de bar
+    grupo = restaurante.cocina(db, "cocina")[0]
+    cocina._todos(grupo, "preparando")
+    cocina._todos(restaurante.cocina(db, "cocina")[0], "listo")
+    cocina._despachar(restaurante.cocina(db, "cocina")[0])
+    assert len(restaurante.cocina(db)) == 1             # queda la del bar
+    # De vuelta en la mesa: pre-cuenta y cobro por platos
+    app.ir("mesas")
+    vista = mesas.pedido_vista
+    vista.precuenta()
+    assert vista.p["estado"] == "cuenta"
+    vista.dividir()
+    app.cerrar_dialogos()
+    lomo_item = next(i for i in vista.p["items"] if i["descripcion"] == "Lomo saltado")
+    cuenta = CuentaMesa(vista, restaurante.por_cobrar(db, vista.pedido_id, {lomo_item["id"]: 1}), app.caja())
+    cuenta.elegir_comprobante()
+    app.cerrar_dialogos()
+    cobro = DialogoCobro(cuenta, app.caja())
+    cobro.abrir()
+    assert cobro.propina is not None                    # el restaurante ofrece registrar la propina
+    cobro.propina.value = "2"
+    correr(app, cobro._confirmar())
+    assert not cobro.error.visible, cobro.error.value
+    assert restaurante.pedido(db, vista.pedido_id)["pagado"] == 22
+    movimientos = ventas.movimientos_de_caja(db, app.caja()["id"])
+    assert any(m["concepto"].startswith("Propina") and m["monto"] == 2 for m in movimientos)
+    # El resto con boleta a un cliente
+    app.cerrar_dialogos()
+    vista.refrescar()
+    cuenta = CuentaMesa(vista, restaurante.por_cobrar(db, vista.pedido_id), app.caja())
+    cuenta.cliente = db.cliente(cliente)
+    cuenta.tipo = "boleta"
+    cobro = DialogoCobro(cuenta, app.caja())
+    cobro.abrir()
+    correr(app, cobro._confirmar())
+    assert not cobro.error.visible, cobro.error.value
+    assert not restaurante.mesas(db)[0]["pedido_id"]    # la mesa quedó libre
+    assert mesas.control.content is mesas.plano
+
+
+def test_restaurante_para_llevar_mover_y_ajustes(app, db):
+    from nucleo import inventario, restaurante
+    _con_restaurante(app, db)
+    inventario.crear_producto(db, {"codigo": "C1", "nombre": "Ceviche", "precio": 25, "tipo": "servicio",
+                                   "area": "cocina"})
+    app.ir("mesas")
+    mesas = app.secciones["mesas"]
+    mesas._nuevo_otro("delivery")
+    dialogo = ultimo_dialogo(app)
+    campos_ = [c for c in dialogo.content.content.controls[0].controls] + [dialogo.content.content.controls[1]]
+    campos_[0].value, campos_[2].value = "Luis", "Jr. Ica 123"
+    correr(app, dialogo.actions[-1].on_click())
+    assert mesas.pedido_vista.p["tipo"] == "delivery"
+    mesas.volver()
+    assert len(mesas.otros.controls) == 1
+    # Mover y unir desde un pedido de mesa
+    m1, m2 = restaurante.mesas(db)[:2]
+    p1 = restaurante.abrir_pedido(db, "mesa", m1["id"], 2)
+    restaurante.abrir_pedido(db, "mesa", m2["id"], 2)
+    mesas.abrir_pedido(p1)
+    mesas.pedido_vista._mover()
+    app.cerrar_dialogos()
+    mesas.pedido_vista._unir()
+    app.cerrar_dialogos()
+    mesas.pedido_vista._editar()
+    app.cerrar_dialogos()
+    mesas.pedido_vista._anular_pedido()
+    app.cerrar_dialogos()
+    # Ajustes: módulos y restaurante
+    app.ir("ajustes")
+    aj = app.secciones["ajustes"]
+    aj.mostrar("modulos")
+    aj.mostrar("restaurante")
+    aj._ambiente(None)
+    app.cerrar_dialogos()
+    aj._agregar_mesas(restaurante.ambientes(db)[0])
+    app.cerrar_dialogos()
+    # Ficha del producto con su receta
+    app.ir("productos")
+    from interfaz.productos import FichaProducto
+    ficha = FichaProducto(app, db.productos()[0], lambda: None)
+    ficha.abrir()
+    ficha.pestana = "receta"
+    ficha._mostrar_pestana()
+    ficha._agregar_insumo(db.productos()[1])
+    assert ficha.receta
+
+
+# ── Módulos por rubro ──
+
+def test_tienda_de_ropa_tallas_y_colores(app, db):
+    from interfaz.productos import FichaProducto
+    from nucleo import inventario, rubros
+    db.guardar_ajustes(modulos=["variantes"])
+    app.aplicar_marca()
+    modelo = inventario.crear_producto(db, {"codigo": "JEAN", "nombre": "Jean clásico", "tipo": "modelo",
+                                            "precio": 89}, costo=40)
+    app.ir("productos")
+    ficha = FichaProducto(app, db.producto(modelo), lambda: None)
+    ficha.abrir()
+    ficha.pestana = "tallas"
+    ficha._mostrar_pestana()
+    ficha._tallas_sugeridas("28 30 32")
+    ficha._agregar_color("Azul")
+    ficha._agregar_color("Negro")
+    ficha.stock_variantes[("30", "Azul")].value = "5"
+    correr(app, ficha._guardar())
+    assert len(rubros.variantes(db, modelo)) == 6
+    tallas, colores, celdas = rubros.matriz(db, modelo)
+    assert celdas[("30", "Azul")]["stock"] == 5
+    # En el punto de venta: el modelo abre la matriz y se elige la talla
+    app.ir("vender")
+    v = app.secciones["vender"]
+    app.cerrar_dialogos()
+    assert any(p["id"] == modelo for p in v._filtrados()) and not any(p.get("modelo_id") for p in v._filtrados())
+    v.agregar(db.producto(modelo))
+    assert "Jean clásico" in ultimo_dialogo(app).title.controls[1].value
+    app.cerrar_dialogos()
+    v.agregar(celdas[("30", "Azul")])
+    assert v.carrito and v.carrito[0]["producto_id"] == celdas[("30", "Azul")]["id"]
+
+
+def test_tecnologia_series_y_garantias(app, db, cliente):
+    import json
+
+    from interfaz.vender import DialogoCobro
+    from nucleo import inventario
+    db.guardar_ajustes(modulos=["series"])
+    app.aplicar_marca()
+    celular = inventario.crear_producto(db, {"codigo": "C9", "nombre": "Celular Z", "precio": 700, "atributos":
+                                             json.dumps({"series": True, "garantia_meses": 12})},
+                                        stock_inicial=[{"almacen_id": 1, "cantidad": 3}])
+    app.ir("vender")
+    v = app.secciones["vender"]
+    app.cerrar_dialogos()
+    v.agregar(db.producto(celular))                      # pide la serie
+    dialogo = ultimo_dialogo(app)
+    campo_serie = dialogo.content.content.controls[1]
+    campo_serie.value = "IMEI-77"
+    correr(app, dialogo.actions[-1].on_click())
+    assert v.carrito[0]["series"] == ["IMEI-77"]
+    v._elegir_cliente(db.cliente(cliente))
+    cobro = DialogoCobro(v, app.caja())
+    cobro.abrir()
+    correr(app, cobro._confirmar())
+    assert not cobro.error.visible, cobro.error.value
+    app.ir("garantias")
+    garantias = app.secciones["garantias"]
+    garantias.buscar.value = "imei-77"
+    garantias.pintar()
+    assert "1 equipo vendido" in garantias.subtitulo.value
+
+
+def test_farmacia_listas_y_libreria(app, db, martillo, cliente):
+    import json
+
+    from interfaz.contactos import FichaCliente
+    from interfaz.productos import FichaProducto
+    from nucleo import inventario, rubros
+    db.guardar_ajustes(modulos=["farmacia", "listas", "libreria"])
+    app.aplicar_marca()
+    pid = inventario.crear_producto(db, {"codigo": "AMX", "nombre": "Amoxil", "precio": 2, "atributos":
+                                         json.dumps({"principio_activo": "Amoxicilina", "receta": True})},
+                                    stock_inicial=[{"almacen_id": 1, "cantidad": 50}])
+    ficha = FichaProducto(app, db.producto(pid), lambda: None)
+    ficha.abrir()
+    assert set(ficha.campos_rubro) >= {"principio_activo", "receta", "isbn"}
+    ficha.campos_rubro["laboratorio"].value = "Bayer"
+    correr(app, ficha._guardar())
+    assert rubros.atributos(db.producto(pid))["laboratorio"] == "Bayer"
+    app.ir("vender")
+    v = app.secciones["vender"]
+    app.cerrar_dialogos()
+    v.buscar.value = "amoxicilina"                        # se busca por principio activo
+    assert [p["id"] for p in v._filtrados()] == [pid]
+    v.agregar(db.producto(pid))
+    assert any("receta" in t for t in textos_avisos(app))
+    # Listas de precios: el cliente mayorista paga su precio
+    mayorista = rubros.guardar_lista(db, "Mayorista", -10)
+    db._ejecutar("UPDATE clientes SET lista_id = ? WHERE id = ?", (mayorista, cliente))
+    v._elegir_cliente(db.cliente(cliente))
+    assert v.carrito[0]["precio"] == 1.8
+    app.ir("ajustes")
+    aj = app.secciones["ajustes"]
+    aj.mostrar("listas")
+    aj._precios_lista(rubros.listas(db)[0])
+    app.cerrar_dialogos()
+    FichaCliente(app, db.cliente(cliente)).abrir()
+    app.cerrar_dialogos()
+    assert martillo

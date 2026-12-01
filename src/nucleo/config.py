@@ -5,7 +5,7 @@ import platform
 
 APP_NOMBRE = "InventaPro"
 APP_DESCRIPCION = "Inventario y punto de venta"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.4.0"
 EDITOR = "Dev_Dayuuu"
 
 # ── Rutas ──
@@ -113,9 +113,17 @@ RUBROS = {
         "lotes": False,
         "ejemplos": [("Menú del día", "Platos", "UND", 6.00, 12.00, 0, "servicio"),
                      ("Lomo saltado", "Platos", "UND", 9.00, 22.00, 0, "servicio"),
+                     ("Ceviche de pescado", "Platos", "UND", 10.00, 25.00, 0, "servicio"),
+                     ("Arroz chaufa", "Platos", "UND", 6.00, 16.00, 0, "servicio"),
                      ("Jugo de naranja", "Bebidas", "UND", 1.80, 6.00, 0, "servicio"),
-                     ("Gaseosa 500 ml", "Bebidas", "UND", 1.60, 3.50, 48),
                      ("Café americano", "Bebidas", "UND", 0.80, 5.00, 0, "servicio"),
+                     ("Chicha morada (jarra)", "Bebidas", "UND", 3.00, 12.00, 0, "servicio"),
+                     ("Gaseosa 500 ml", "Bebidas", "UND", 1.60, 3.50, 48),
+                     ("Agua mineral 625 ml", "Bebidas", "UND", 0.90, 2.50, 36),
+                     ("Torta de chocolate", "Postres", "UND", 2.50, 7.00, 0, "servicio"),
+                     ("Arroz extra", "Insumos", "KG", 3.80, 0, 25),
+                     ("Carne de res (lomo)", "Insumos", "KG", 32.00, 0, 8),
+                     ("Papa amarilla", "Insumos", "KG", 3.50, 0, 20),
                      ("Táper descartable", "Desechables", "UND", 0.25, 0.50, 200)],
     },
     "distribuidora": {
@@ -149,7 +157,14 @@ UNIDADES = [
     ("SRV", "Servicio", False),
 ]
 
-TIPOS_PRODUCTO = {"producto": "Producto", "servicio": "Servicio (sin stock)"}
+# Código UN/ECE (catálogo 03 de SUNAT) que corresponde a cada unidad al emitir comprobantes electrónicos.
+# Se puede cambiar por unidad en Ajustes › Categorías y unidades.
+UNIDADES_SUNAT = {"UND": "NIU", "KG": "KGM", "G": "GRM", "M": "MTR", "LT": "LTR", "GLN": "GLL", "CJA": "BX",
+                  "PAQ": "PK", "DOC": "DZN", "PAR": "PR", "BLS": "BG", "ROL": "NIU", "PZA": "C62", "BLI": "NIU",
+                  "FCO": "BO", "TUB": "TU", "SRV": "ZZ"}
+
+TIPOS_PRODUCTO = {"producto": "Producto", "servicio": "Servicio (sin stock)",
+                  "modelo": "Modelo con tallas y colores"}
 IMPUESTOS = {"gravado": "Gravado", "exonerado": "Exonerado", "inafecto": "Inafecto"}
 
 # ── Ventas ──
@@ -159,6 +174,96 @@ METODOS_PAGO = {"efectivo": "Efectivo", "tarjeta": "Tarjeta", "yape": "Yape / Pl
                 "credito": "Crédito"}
 TIPOS_DOC_CLIENTE = {"DNI": "DNI", "RUC": "RUC", "CE": "Carné de extranjería", "PAS": "Pasaporte", "-": "Sin documento"}
 CLIENTE_VARIOS = 1          # id fijo del cliente genérico («Clientes varios»)
+
+# ── Módulos según el rubro ──
+# Cada módulo agrega sus vistas al menú y sus campos a la ficha del producto. El asistente activa los del rubro
+# elegido; en Ajustes › Módulos del negocio se prenden o apagan (hay negocios mixtos).
+MODULOS = {
+    "restaurante": {
+        "nombre": "Restaurante y cafetería", "icono": "RESTAURANT_MENU",
+        "descripcion": "Mesas por ambiente, pedidos (mesa, para llevar y delivery), comandas a cocina y bar, pantalla "
+                       "de cocina, pre-cuenta, cuenta dividida, mozos y recetas que descuentan insumos.",
+        "secciones": ["mesas", "cocina"],
+    },
+    "variantes": {
+        "nombre": "Tallas y colores", "icono": "CHECKROOM",
+        "descripcion": "Modelos con tallas y colores: cada combinación tiene su propio stock, código de barras y "
+                       "precio. Al vender se elige en una matriz de talla × color o se escanea la etiqueta.",
+        "secciones": [],
+    },
+    "farmacia": {
+        "nombre": "Botica y farmacia", "icono": "MEDICATION_OUTLINED",
+        "descripcion": "Principio activo, concentración, forma farmacéutica, laboratorio y registro sanitario. "
+                       "Buscar por principio activo muestra todas las marcas (genéricos) y avisa si requiere receta.",
+        "secciones": [],
+        "campos": [("principio_activo", "Principio activo", "texto"), ("concentracion", "Concentración", "texto"),
+                   ("forma", "Forma farmacéutica", "texto"), ("laboratorio", "Laboratorio", "texto"),
+                   ("registro", "Registro sanitario", "texto"), ("receta", "Requiere receta médica", "si_no")],
+    },
+    "series": {
+        "nombre": "Series, IMEI y garantías", "icono": "VERIFIED_USER_OUTLINED",
+        "descripcion": "Pide el número de serie o IMEI al vender, lo imprime en el comprobante y permite buscar "
+                       "cualquier equipo vendido para ver su garantía.",
+        "secciones": ["garantias"],
+        "campos": [("series", "Pide número de serie o IMEI al vender", "si_no"),
+                   ("garantia_meses", "Garantía (meses)", "numero")],
+    },
+    "listas": {
+        "nombre": "Listas de precios", "icono": "PRICE_CHANGE_OUTLINED",
+        "descripcion": "Precios distintos por tipo de cliente (mayorista, bodeguero, especial): un porcentaje sobre "
+                       "el precio normal o precios propios por producto. Al elegir al cliente, la venta usa su lista.",
+        "secciones": [],
+    },
+    "libreria": {
+        "nombre": "Datos de libros", "icono": "MENU_BOOK_OUTLINED",
+        "descripcion": "ISBN, autor, editorial y edición en la ficha del libro; se busca por cualquiera de ellos.",
+        "secciones": [],
+        "campos": [("isbn", "ISBN", "texto"), ("autor", "Autor", "texto"), ("editorial", "Editorial", "texto"),
+                   ("edicion", "Edición / año", "texto")],
+    },
+}
+MODULOS_POR_RUBRO = {"restaurante": ["restaurante"], "ropa": ["variantes"], "farmacia": ["farmacia"],
+                     "tecnologia": ["series"], "distribuidora": ["listas"], "libreria": ["libreria"]}
+TALLAS_SUGERIDAS = {"Ropa (letras)": "XS S M L XL XXL", "Pantalones": "28 30 32 34 36 38",
+                    "Calzado": "35 36 37 38 39 40 41 42 43 44", "Niños": "2 4 6 8 10 12 14 16", "Única": "Única"}
+COLORES_SUGERIDOS = ["Negro", "Blanco", "Azul", "Rojo", "Gris", "Beige", "Verde", "Rosado", "Marrón", "Celeste"]
+
+
+def campos_de_modulos(ajustes):
+    """Los datos extra que piden los módulos activos en la ficha del producto: [(clave, etiqueta, tipo)]."""
+    return [c for m in modulos_activos(ajustes) for c in MODULOS[m].get("campos", [])]
+
+
+def modulos_activos(ajustes):
+    """Los módulos encendidos; si nunca se eligieron, los del rubro."""
+    elegidos = ajustes.get("modulos")
+    if elegidos is None:
+        elegidos = MODULOS_POR_RUBRO.get(ajustes.get("rubro") or "", [])
+    return [m for m in elegidos if m in MODULOS]
+
+
+def seccion_de_modulo(clave):
+    return next((m for m, datos in MODULOS.items() if clave in datos["secciones"]), None)
+
+
+# ── Restaurante ──
+AREAS_PREPARACION = {"cocina": "Cocina", "bar": "Bar", "": "No se prepara (se sirve directo)"}
+NOTAS_RAPIDAS = ["Sin cebolla", "Sin ají", "Poco sal", "Sin hielo", "Bien cocido", "Término medio", "Para llevar",
+                 "Aparte la salsa", "Sin cremas", "Extra queso"]
+
+# ── Facturación electrónica (SUNAT) ──
+PROVEEDORES_SUNAT = {
+    "prueba": ("Modo de prueba", "Simula la emisión: genera el código QR y el resumen, pero no envía nada a SUNAT. "
+                                 "Sirve para capacitar al personal y probar la configuración."),
+    "nubefact": ("Nubefact (en la nube)", "PSE y OSE autorizado por SUNAT. Firma y envía cada comprobante; necesita "
+                                          "internet al vender (si no hay, el comprobante queda en cola)."),
+    "nubefact_local": ("Nubefact OFFLINE o PSE compatible", "La misma API instalada en esta PC (localhost) u otro "
+                                                            "proveedor que use el formato JSON de Nubefact."),
+}
+REGIMENES_SUNAT = {"nrus": "Nuevo RUS", "rer": "Régimen Especial (RER)", "mype": "Régimen MYPE Tributario",
+                   "general": "Régimen General"}
+MOTIVOS_NOTA_CREDITO = {"01": "Anulación de la operación", "02": "Anulación por error en el RUC",
+                        "06": "Devolución total"}
 
 # ── Compras ──
 DOCUMENTOS_COMPRA = {"factura": "Factura", "boleta": "Boleta", "guia": "Guía de remisión", "nota": "Nota de venta",
@@ -192,15 +297,20 @@ ROLES = {
     "supervisor": ("Supervisor", "Todo el día a día (ventas, inventario, compras y reportes) sin la configuración."),
     "cajero": ("Cajero / vendedor", "Vende, cobra, maneja la caja y registra clientes. No ve costos ni utilidades."),
     "almacen": ("Almacenero", "Productos, inventario, compras y proveedores. No vende ni ve la caja."),
+    "mozo": ("Mozo / mesero", "Restaurante: abre mesas, toma pedidos, los envía a cocina e imprime la pre-cuenta. "
+                              "No cobra."),
+    "cocinero": ("Cocina / bar", "Restaurante: solo la pantalla de cocina para preparar y despachar los pedidos."),
 }
-SECCIONES_TODAS = {"panel", "vender", "ventas", "caja", "clientes", "productos", "inventario", "compras",
-                   "proveedores", "reportes", "ajustes"}
+SECCIONES_TODAS = {"panel", "vender", "mesas", "cocina", "ventas", "electronicos", "garantias", "caja", "clientes",
+                   "productos", "inventario", "compras", "proveedores", "reportes", "ajustes"}
 PERMISOS = {
     "admin": SECCIONES_TODAS | {"ver_costos", "anular", "descuento_libre", "editar_precios", "editar"},
     "supervisor": (SECCIONES_TODAS - {"ajustes"}) | {"ver_costos", "anular", "descuento_libre", "editar_precios",
                                                       "editar"},
-    "cajero": {"panel", "vender", "ventas", "caja", "clientes"},
+    "cajero": {"panel", "vender", "mesas", "cocina", "ventas", "electronicos", "garantias", "caja", "clientes"},
     "almacen": {"panel", "productos", "inventario", "compras", "proveedores", "reportes", "ver_costos", "editar"},
+    "mozo": {"mesas", "cocina"},
+    "cocinero": {"cocina"},
 }
 
 COLORES_MARCA = ["#0F766E", "#2563EB", "#16A34A", "#7C3AED", "#DB2777", "#E11D48", "#EA580C", "#CA8A04",
@@ -241,6 +351,28 @@ AJUSTES_DEFECTO = {
     "ticket_leyenda": "Comprobante interno. No reemplaza al comprobante electrónico.",
     "ticket_abrir": True,             # abrir el comprobante para imprimir al terminar cada venta
     "cotizacion_dias": 7,
+    "icbper_monto": 0.50,             # impuesto al consumo de bolsas de plástico, por bolsa (Ley 30884)
+    # Módulos del negocio (None = los del rubro) y restaurante
+    "modulos": None,
+    "restaurante_mozos": [],          # nombres de los mozos (no necesitan usuario en el sistema)
+    "restaurante_imprimir_comandas": True,
+    "restaurante_propina_pct": 10.0,  # propina sugerida en la pre-cuenta (0 = no se muestra)
+    # Facturación electrónica (SUNAT)
+    "sunat_activo": False,            # boletas y facturas se emiten como comprobantes electrónicos
+    "sunat_proveedor": "prueba",      # prueba | nubefact | nubefact_local
+    "sunat_ruta": "",                 # URL de la API del proveedor
+    "sunat_token": "",
+    "sunat_regimen": "mype",          # nrus no emite facturas
+    "sunat_amazonia": False,          # exoneración del IGV de la Ley 27037 (afectación 20 y leyenda 2001)
+    "sunat_enviar_cliente": False,    # el proveedor envía el comprobante al correo del cliente
+    "sunat_codigo_producto": "",      # código de producto SUNAT (8 dígitos) para los productos que no tienen uno
+    "serie_nc_boleta": "BC01",        # notas de crédito que modifican boletas
+    "serie_nc_factura": "FC01",       # notas de crédito que modifican facturas
+    # Pantalla de inicio de sesión
+    "login_fondo": "aurora",          # aurora (animado con el color de la marca) | imagen | solido
+    "login_oscurecer": 0.45,          # velo sobre la imagen de fondo (0 a 0.85)
+    "login_animaciones": True,
+    "login_mensaje": "",              # frase de bienvenida en el panel de la marca
     # Seguridad
     "bloqueo_inactividad_min": 30,
     "intentos_maximos": 5,

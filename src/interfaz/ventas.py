@@ -2,7 +2,7 @@
 
 import flet as ft
 
-from nucleo import config, documentos
+from nucleo import config, sunat
 from nucleo import ventas as nv
 from nucleo.utils import cantidad, coincide, fh_corta, plural
 
@@ -32,7 +32,8 @@ class Ventas:
                 else estilo.kpi("Al crédito", "—", ft.Icons.HANDSHAKE_OUTLINED, estilo.AMBAR),
         }
         self.tabla = Tabla([("Comprobante", 150), ("Fecha", 130), ("Cliente", None), ("Vendedor", 100),
-                            ("Pago", 140), ("Total", 110, "der"), ("Saldo", 100, "der"), ("Estado", 96, "centro")],
+                            ("Pago", 140), ("Total", 110, "der"), ("Saldo", 100, "der"), ("Estado", 96, "centro"),
+                            ("SUNAT", 46, "centro")],
                            al_tocar=self.detalle, alto_fila=50,
                            vacio=estilo.estado_vacio(ft.Icons.RECEIPT_LONG_OUTLINED, "Sin ventas",
                                                      "No hay ventas en el período elegido.",
@@ -96,10 +97,23 @@ class Ventas:
                         style=ft.TextStyle(decoration=ft.TextDecoration.LINE_THROUGH) if anulada else None),
                 celda_texto(self.app.dinero(v["saldo"]) if v["saldo"] > 0.004 else "—",
                             color=estilo.AMBAR if v["saldo"] > 0.004 else None),
-                estilo.insignia("Anulada" if anulada else "Emitida", estilo.ROJO if anulada else estilo.VERDE)]))
+                estilo.insignia("Anulada" if anulada else "Emitida", estilo.ROJO if anulada else estilo.VERDE),
+                self._icono_sunat(v)]))
         self.subtitulo.value = plural(len(filas), "comprobante") + " en la lista"
         actualizar(self.subtitulo)
         self.tabla.filas(filas)
+
+    @staticmethod
+    def _icono_sunat(venta):
+        """Estado del comprobante electrónico en la lista (vacío si es un documento interno)."""
+        from .electronicos import COLORES, ICONOS
+        estado = venta.get("sunat_estado")
+        if not estado:
+            return ft.Container()
+        if venta.get("sunat_baja") in ("pendiente", "enviada"):
+            estado = "enviado"
+        return ft.Icon(ICONOS.get(estado, ft.Icons.CLOUD_OUTLINED), size=18, color=COLORES.get(estado),
+                       tooltip=f"SUNAT: {sunat.ESTADOS.get(estado, estado)}")
 
     def detalle(self, venta):
         DetalleVenta(self.app, venta["id"], self.refrescar).abrir()
@@ -158,6 +172,10 @@ class DetalleVenta:
                                               f"{v['motivo_anulacion']}", estilo.ROJO, ft.Icons.BLOCK))
         if v.get("notas"):
             cabecera.append(secundario(f"Nota: {v['notas']}", 12))
+        from .electronicos import tarjeta_sunat
+        bloque_sunat = tarjeta_sunat(app, v, self._cambio)
+        if bloque_sunat:
+            cabecera.append(bloque_sunat)
         acciones = [boton("Ticket", ft.Icons.PRINT_OUTLINED, accion(self._imprimir, "ticket")),
                     boton("PDF A4", ft.Icons.PICTURE_AS_PDF_OUTLINED, accion(self._imprimir, "a4"))]
         if v["saldo"] > 0.004 and not anulada and app.puede("clientes"):
@@ -173,13 +191,7 @@ class DetalleVenta:
             icono=ft.Icons.RECEIPT_LONG_OUTLINED, color_icono=estilo.ROJO if anulada else None)
 
     def _imprimir(self, formato):
-        v = self.venta
-        if formato == "a4":
-            datos = documentos.comprobante_a4(v, self.app.ajustes, self.app.logo())
-        else:
-            ancho = int(self.app.ajustes.get("ticket_ancho") or 80)
-            datos = documentos.ticket(v, self.app.ajustes, self.app.logo(), ancho if ancho in (58, 80) else 80)
-        self.app.abrir_pdf(datos, f"{v['documento']}{'-A4' if formato == 'a4' else ''}")
+        self.app.imprimir_venta(self.venta, formato)
 
     def _cobrar(self):
         from .contactos import dialogo_cobro
@@ -189,6 +201,11 @@ class DetalleVenta:
     def _anular(self):
         v = self.venta
         app = self.app
+        if v.get("sunat_estado") in ("pendiente", "enviado", "aceptado", "observado"):
+            from .electronicos import dialogo_anular_electronico
+            app.cerrar_dialogo()
+            dialogo_anular_electronico(app, v, self._cambio)
+            return
 
         def anular(motivo):
             nv.anular_venta(app.db, v["id"], app.usuario["usuario"], motivo, app.caja())

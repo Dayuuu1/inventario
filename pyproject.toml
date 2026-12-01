@@ -1,6 +1,6 @@
 [project]
 name = "inventapro"
-version = "1.1.0"
+version = "1.4.0"
 description = "Inventario y punto de venta personalizable para cualquier negocio (Flet, Windows)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,6 +11,7 @@ dependencies = [
     "openpyxl==3.1.5",        # reportes, catálogo e importación en Excel
     "fpdf2==2.9.0",           # comprobantes, etiquetas y reportes en PDF
     "pillow==13.0.0",         # logo e imágenes de productos
+    "segno==1.6.6",           # código QR de los comprobantes electrónicos
 ]
 
 [project.optional-dependencies]

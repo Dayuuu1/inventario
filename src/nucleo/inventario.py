@@ -99,7 +99,7 @@ def mover(con, producto_id, almacen_id, cantidad, tipo, costo=None, documento=""
         raise ValueError(f"Tipo de movimiento desconocido: {tipo}")
     producto = _producto(con, producto_id)
     cantidad = redondear(cantidad, 6)
-    if producto["tipo"] == "servicio" or abs(cantidad) <= EPS:
+    if producto["tipo"] in ("servicio", "modelo") or abs(cantidad) <= EPS:   # sin stock propio
         return []
     fecha = fecha or fh_texto(ahora())
     lote = (lote or "").strip()

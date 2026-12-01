@@ -48,11 +48,20 @@ GENERAL = [
          lado="pantalla", icono=ft.Icons.WAVING_HAND_OUTLINED),
     Paso("Panel", "La portada del negocio: cuánto vendiste hoy, el ticket promedio, la utilidad, un gráfico de los "
          "últimos 14 días, lo más vendido y las alertas que requieren tu atención.", "menu:panel", "menu"),
+    Paso("Mesas", "El salón del restaurante: cada mesa con su estado (libre, ocupada, pidió la cuenta), el tiempo y "
+         "lo consumido. Desde aquí se toman los pedidos, se envían a cocina y se cobra.", "menu:mesas", "menu"),
+    Paso("Cocina", "La pantalla de cocina y bar: las comandas en orden de llegada, con el tiempo de espera. Se marca "
+         "cada plato como en preparación y listo para que el mozo lo sirva.", "menu:cocina", "menu"),
     Paso("Vender", "El punto de venta. Busca los productos o pásalos por la lectora de códigos de barras, arma la "
          "venta y cobra en efectivo, tarjeta, Yape/Plin, transferencia o al crédito.", "menu:vender", "menu",
          atajo="F1"),
     Paso("Ventas", "El historial de comprobantes: búscalos por número o cliente, reimprímelos en ticket o A4, "
          "cobra los saldos pendientes o anula una venta con su motivo (el stock vuelve solo).", "menu:ventas", "menu"),
+    Paso("Comprobantes SUNAT", "Las boletas y facturas electrónicas con su estado ante SUNAT: aceptadas, por "
+         "enviar o con problemas, y el plazo para enviarlas. Se envían solas; aquí ves que todo esté al día.",
+         "menu:electronicos", "menu"),
+    Paso("Garantías", "Busca cualquier equipo vendido por su serie o IMEI para ver su comprobante y si sigue en "
+         "garantía.", "menu:garantias", "menu"),
     Paso("Caja", "Abre la caja al empezar el turno con el efectivo inicial, registra ingresos y egresos, y al final "
          "ciérrala contando billetes y monedas: el sistema te dice si sobra o falta.", "menu:caja", "menu"),
     Paso("Clientes", "Tus clientes con su DNI o RUC, su límite de crédito y su estado de cuenta. Desde aquí cobras lo "
@@ -68,8 +77,9 @@ GENERAL = [
     Paso("Reportes", "14 reportes listos para imprimir o enviar en Excel, PDF o CSV: ventas, utilidad, inventario "
          "valorizado, kardex, compras, cuentas por cobrar y por pagar, cierres de caja y más.", "menu:reportes",
          "menu"),
-    Paso("Ajustes", "Datos y logo del negocio, colores, impuestos y moneda, comprobantes y series, almacenes, "
-         "categorías, usuarios y permisos, y las copias de respaldo.", "menu:ajustes", "menu"),
+    Paso("Ajustes", "Datos y logo del negocio, colores y fondo del inicio de sesión, impuestos, comprobantes y "
+         "series, facturación electrónica (SUNAT), almacenes, usuarios y permisos, y las copias de respaldo.",
+         "menu:ajustes", "menu"),
     Paso("Nueva venta", "El atajo más usado: te lleva directo al punto de venta desde cualquier vista.",
          "nueva_venta", "menu-abajo", atajo="F1", icono=ft.Icons.ADD_SHOPPING_CART),
     Paso("Tu cuenta", "El usuario con el que trabajas y su rol. En el botón de los tres puntos cambias tu contraseña, bloqueas la pantalla "
@@ -143,6 +153,51 @@ GUIAS = {
              "las que tienen saldo pendiente o las anuladas.", "filtros", "abajo-der"),
         Paso("Comprobantes", "Toca una venta para ver su detalle, reimprimirla en ticket o en A4, cobrar su saldo o "
              "anularla indicando el motivo.", "tabla", "arriba-der"),
+    ]),
+    "mesas": ("Mesas", ft.Icons.TABLE_RESTAURANT_OUTLINED, [
+        Paso("¿Cómo se trabaja con las mesas?", "Toca una mesa libre para abrirla (personas y mozo). Dentro, toca los "
+             "platos de la carta, agrega notas (sin cebolla, término medio) y pulsa «Enviar a cocina»: sale la comanda. "
+             "Al final imprime la pre-cuenta y cobra todo o por platos.", lado="centro"),
+        Paso("El día de un vistazo", "Mesas libres y ocupadas, platos listos esperando al mozo y lo que suman las "
+             "mesas abiertas.", "kpis", "abajo-der"),
+        Paso("Ambientes y estados", "Filtra por ambiente (salón, terraza…). El color dice el estado: verde libre, "
+             "ámbar ocupada, azul pidió la cuenta; la campana avisa que hay platos listos.", "ambientes", "abajo-der"),
+        Paso("El plano", "Cada mesa muestra el consumo, el tiempo que lleva ocupada (se pone rojo si se demora), las "
+             "personas y el mozo. Tócala para ver o tomar su pedido.", "plano", "arriba-der"),
+        Paso("Para llevar y delivery", "Pedidos sin mesa: con el nombre, el teléfono y, en el delivery, la dirección. "
+             "Pasan por la cocina igual que los de mesa.", "acciones", "abajo-der"),
+    ]),
+    "garantias": ("Garantías", ft.Icons.VERIFIED_USER_OUTLINED, [
+        Paso("¿Para qué sirve esta vista?", "Cuando un cliente vuelve con un equipo, búscalo aquí por su serie o IMEI "
+             "(puedes escanearla), su nombre o el comprobante: verás cuándo lo compró y si sigue en garantía.",
+             lado="centro"),
+        Paso("Buscar", "Escribe o escanea la serie; también sirve el nombre del cliente o el número de la boleta.",
+             "buscar", "abajo-der"),
+        Paso("Equipos vendidos", "Cada equipo con su comprobante y la fecha hasta la que tiene garantía. Tócalo para "
+             "ver la venta completa.", "tabla", "abajo-der"),
+    ]),
+    "cocina": ("Cocina", ft.Icons.SOUP_KITCHEN_OUTLINED, [
+        Paso("¿Para qué sirve la pantalla de cocina?", "Aquí llegan los pedidos que envían los mozos, el más antiguo "
+             "primero. Cocina y bar marcan lo que preparan y avisan cuando está listo; la mesa lo ve al instante.",
+             lado="centro"),
+        Paso("Cocina o bar", "Muestra solo lo de cocina, solo lo del bar o todo junto.", "filtro", "abajo-der"),
+        Paso("Comandas", "Cada tarjeta es una comanda: mesa, mozo y minutos de espera (verde, ámbar y rojo). Toca un "
+             "plato para pasarlo a «preparando» y luego a «listo»; «Despachar» la quita cuando sale.", "tablero",
+             "abajo-der"),
+    ]),
+    "electronicos": ("Comprobantes SUNAT", ft.Icons.CLOUD_SYNC_OUTLINED, [
+        Paso("¿Para qué sirve esta vista?", "Aquí controlas tus comprobantes electrónicos. Cada boleta o factura se "
+             "envía sola a SUNAT al cobrar; si no hay internet queda en cola y se reintenta. Esta vista te dice si "
+             "todo está aceptado y qué falta enviar antes de que venza el plazo.", lado="centro"),
+        Paso("Estado de un vistazo", "Cuántos fueron aceptados, cuántos esperan ser enviados, cuántos tienen "
+             "problemas y el último día para enviar el más antiguo (3 días para facturas).", "kpis", "abajo-der"),
+        Paso("Buscar y filtrar", "Busca por número, cliente o mensaje de SUNAT y filtra los que están por enviar, "
+             "los que tienen problemas, los aceptados o los dados de baja.", "filtros", "abajo-der"),
+        Paso("Comprobantes", "Toca uno para ver la respuesta de SUNAT, su valor resumen y los enlaces al PDF, XML y "
+             "constancia (CDR). Desde ahí reintentas un envío o reemites uno rechazado.", "tabla", "arriba-der"),
+        Paso("Enviar ahora y configurar", "«Enviar pendientes ahora» fuerza el envío sin esperar al ciclo automático. "
+             "«Configurar» lleva a Ajustes › Facturación electrónica (proveedor, token, series, Amazonía…).",
+             "acciones", "abajo-der"),
     ]),
     "caja": ("Caja", ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, [
         Paso("¿Para qué sirve la caja?", "Controla el dinero de cada turno: la abres con un monto inicial, el sistema "
@@ -225,8 +280,9 @@ GUIAS = {
     "ajustes": ("Ajustes", ft.Icons.SETTINGS_OUTLINED, [
         Paso("¿Para qué sirven los ajustes?", "Aquí adaptas InventaPro a tu negocio. Cada cambio queda registrado en "
              "la bitácora.", lado="centro"),
-        Paso("Apartados", "Negocio y marca (logo, colores, tema), moneda e impuestos, comprobantes y series, "
-             "inventario, categorías y unidades, almacenes, usuarios y roles, respaldos y la bitácora.", "menu", "der"),
+        Paso("Apartados", "Negocio y marca (logo, colores, tema y el fondo del inicio de sesión), moneda e "
+             "impuestos, comprobantes y series, facturación electrónica (SUNAT), inventario, categorías y unidades, "
+             "almacenes, usuarios y roles, respaldos y la bitácora.", "menu", "der"),
         Paso("Opciones del apartado", "Los interruptores se guardan al momento; los formularios, con su botón "
              "«Guardar». En «Respaldo y migración» activa la copia diaria en un USB: es tu seguro.", "cuerpo",
              "abajo-izq"),
@@ -374,7 +430,7 @@ class Guia:
             zonas = app.shell.zonas
         else:
             if app.seccion != clave:
-                if not app.puede(clave):
+                if not app.disponible(clave):
                     return False
                 app.ir(clave)
             zonas = getattr(app.secciones.get(clave), "zonas", {})

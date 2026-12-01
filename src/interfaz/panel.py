@@ -5,8 +5,8 @@ from datetime import timedelta
 
 import flet as ft
 
-from nucleo import compras, config, inventario, ventas
-from nucleo.utils import DIAS_CORTOS, ahora, cantidad, fecha_larga, fh_desde, plural, saludo
+from nucleo import compras, config, inventario, restaurante, sunat, ventas
+from nucleo.utils import DIAS_CORTOS, ahora, cantidad, fecha_corta, fecha_larga, fh_desde, plural, saludo
 
 from . import estilo
 from .estilo import Marca, accion, actualizar, boton, secundario, tarjeta
@@ -198,6 +198,30 @@ class Panel:
     def _pintar_alertas(self, bajos):
         app, db = self.app, self.db
         alertas = []
+        if app.disponible("mesas"):
+            r = restaurante.resumen(db)
+            if r["ocupadas"] or r["para_llevar"]:
+                partes = [f"{r['cuenta']} pidieron la cuenta"] if r["cuenta"] else []
+                if r["listos"]:
+                    partes.append(f"{plural(r['listos'], 'plato listo', 'platos listos')} para servir")
+                partes.append(f"{app.dinero(r['en_mesas'])} en mesas")
+                alertas.append((estilo.CIAN if not r["listos"] else estilo.AMBAR, ft.Icons.TABLE_RESTAURANT_OUTLINED,
+                                f"{plural(r['ocupadas'], 'mesa ocupada', 'mesas ocupadas')}"
+                                + (f" y {r['para_llevar']} para llevar o delivery" if r["para_llevar"] else ""),
+                                " · ".join(partes), "mesas"))
+        if sunat.activo(app.ajustes) and app.puede("electronicos"):
+            r = sunat.contar(db)
+            if r["con_problemas"]:
+                alertas.append((estilo.ROJO, ft.Icons.GPP_BAD_OUTLINED,
+                                f"{plural(r['con_problemas'], 'comprobante electrónico', 'comprobantes electrónicos')} "
+                                "con problemas", "SUNAT los rechazó o no se pudieron enviar: revísalos y corrígelos.",
+                                "electronicos"))
+            if r["pendiente"]:
+                vence = r["primer_vencimiento"]
+                alertas.append((estilo.ROJO if r["vence_pronto"] else estilo.AMBAR, ft.Icons.CLOUD_UPLOAD_OUTLINED,
+                                f"{plural(r['pendiente'], 'comprobante', 'comprobantes')} por enviar a SUNAT",
+                                (f"El plazo del más antiguo vence el {fecha_corta(vence)}. " if vence else "")
+                                + "Se envían solos cuando hay internet.", "electronicos"))
         agotados = [p for p in bajos if p["stock"] <= 0]
         if agotados:
             alertas.append((estilo.ROJO, ft.Icons.REMOVE_SHOPPING_CART_OUTLINED,

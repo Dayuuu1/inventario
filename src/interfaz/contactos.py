@@ -33,13 +33,19 @@ class FichaCliente:
                                           ancho=220, helper="0 o vacío = sin límite")
         self.notas = campo("Notas", c.get("notas") or "", max_length=300, multiline=True, min_lines=1, max_lines=3)
         self.error = ft.Text("", size=12.5, color=estilo.ROJO, visible=False)
+        self.lista = None
+        if "listas" in config.modulos_activos(app.ajustes):     # distribuidora: lista de precios del cliente
+            from nucleo import rubros
+            opciones = [("", "Precio normal")] + [(str(l["id"]), l["nombre"]) for l in rubros.listas(app.db)]
+            self.lista = estilo.desplegable("Lista de precios", opciones, str(c.get("lista_id") or ""), expand=True)
 
     def abrir(self):
         app = self.app
         self.nombre.on_submit = tarea(self._guardar)
         app.dialogo("Nuevo cliente" if not self.cliente else "Editar cliente", ft.Column([
             ft.Row([self.tipo_doc, self.num_doc], spacing=10), self.nombre, self.direccion,
-            ft.Row([self.telefono, self.correo], spacing=10), self.limite, self.notas, self.error,
+            ft.Row([self.telefono, self.correo], spacing=10),
+            ft.Row([self.limite, self.lista], spacing=10) if self.lista else self.limite, self.notas, self.error,
         ], tight=True, spacing=12), [
             boton("Cancelar", on_click=accion(app.cerrar_dialogo), tipo="fantasma"),
             boton("Guardar", ft.Icons.CHECK, tarea(self._guardar), "primario")], ancho=520,
@@ -63,6 +69,8 @@ class FichaCliente:
             (self.nombre.value or "").split()), "direccion": (self.direccion.value or "").strip(),
             "telefono": (self.telefono.value or "").strip(), "correo": correo,
             "limite_credito": numero(self.limite.value, 0) or 0, "notas": (self.notas.value or "").strip()}
+        if self.lista is not None:
+            datos["lista_id"] = int(self.lista.value) if self.lista.value else None
         try:
             cliente_id = self.app.db.guardar_cliente(datos, self.cliente["id"] if self.cliente else None)
         except ValueError as e:

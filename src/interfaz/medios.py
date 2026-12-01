@@ -40,3 +40,18 @@ def preparar_imagen(ruta) -> bytes:
     salida = io.BytesIO()
     imagen.save(salida, "JPEG", quality=86, optimize=True)
     return salida.getvalue()
+
+
+def preparar_fondo(ruta) -> bytes:
+    """Fondo de la pantalla de inicio de sesión: JPEG de hasta 1920 × 1200, sin metadatos."""
+    imagen = _abrir(ruta)
+    if imagen.mode in ("RGBA", "LA", "P"):
+        imagen = imagen.convert("RGBA")
+        fondo = Image.new("RGB", imagen.size, (15, 23, 42))
+        fondo.paste(imagen, mask=imagen.split()[-1])
+        imagen = fondo
+    imagen = imagen.convert("RGB")
+    imagen.thumbnail((1920, 1200), Image.LANCZOS)
+    salida = io.BytesIO()
+    imagen.save(salida, "JPEG", quality=84, optimize=True, progressive=True)
+    return salida.getvalue()

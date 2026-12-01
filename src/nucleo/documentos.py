@@ -1,5 +1,8 @@
 """Documentos en PDF: comprobante de venta (ticket térmico de 80/58 mm o A4), cotización, cierre de caja y
-etiquetas con código de barras."""
+etiquetas con código de barras.
+
+Los comprobantes electrónicos (sunat.datos_impresion) agregan la representación impresa que pide SUNAT: código QR
+(nivel Q), valor resumen, leyendas (Amazonía), forma de pago y, en las notas de crédito, el documento que modifican."""
 
 import io
 import json
@@ -177,6 +180,10 @@ class _Ticket:
     def espacio(self, mm=1.5):
         self.pdf.set_y(self.pdf.get_y() + mm)
 
+    def imagen(self, png, ancho_mm):
+        self.pdf.image(io.BytesIO(png), x=(self.ancho - ancho_mm) / 2, y=self.pdf.get_y(), w=ancho_mm, h=ancho_mm)
+        self.pdf.set_y(self.pdf.get_y() + ancho_mm + 1)
+
     def logo(self, logo, alto=16):
         try:
             from PIL import Image
@@ -206,21 +213,69 @@ def _encabezado_ticket(t, empresa, logo):
         t.centrado(linea, -0.5)
 
 
-def ticket(venta, empresa, logo=None, ancho=80):
-    """Comprobante de una venta registrada (ventas.obtener) para impresora térmica."""
-    moneda = empresa.get("moneda") or "S/"
+def _qr_png(texto, escala=5):
+    """Código QR (nivel de corrección Q, como pide SUNAT) en PNG."""
+    import segno
+    buffer = io.BytesIO()
+    segno.make(texto, error="q", micro=False).save(buffer, kind="png", scale=escala, border=1)
+    return buffer.getvalue()
+
+
+def _lineas_totales(venta, empresa, electronico):
+    """(etiqueta, monto) de los totales: los del comprobante electrónico si lo es (cuadran con el XML)."""
+    moneda_pct = float(empresa.get("impuesto_pct") or 0)
     nombre_impuesto = empresa.get("impuesto_nombre") or "IGV"
-    pct = float(empresa.get("impuesto_pct") or 0)
+    lineas = []
+    if venta.get("descuento") and not electronico:
+        lineas += [("Subtotal", venta["subtotal"]), ("Descuento", -venta["descuento"])]
+    if electronico:
+        t = electronico["totales"]
+        if t["gravada"]:
+            lineas.append(("Op. gravada", t["gravada"]))
+        if t["exonerada"]:
+            lineas.append(("Op. exonerada", t["exonerada"]))
+        if t["inafecta"]:
+            lineas.append(("Op. inafecta", t["inafecta"]))
+        lineas.append((f"{nombre_impuesto} ({moneda_pct:g} %)" if t["igv"] else nombre_impuesto, t["igv"]))
+        if t["icbper"]:
+            lineas.append(("ICBPER (bolsas)", t["icbper"]))
+        return lineas
+    if moneda_pct and venta["impuesto"]:
+        lineas.append(("Op. gravada", venta["gravado"]))
+    if moneda_pct and venta["exonerado"]:
+        lineas.append(("Op. exonerada", venta["exonerado"]))
+    if moneda_pct and venta["impuesto"]:
+        lineas.append((f"{nombre_impuesto} ({moneda_pct:g} %)", venta["impuesto"]))
+    if venta.get("icbper"):
+        lineas.append(("ICBPER (bolsas)", venta["icbper"]))
+    return lineas
+
+
+def ticket(venta, empresa, logo=None, ancho=80, electronico=None, nota=None):
+    """Comprobante de una venta registrada (ventas.obtener) para impresora térmica.
+
+    `electronico`: sunat.datos_impresion() si es un comprobante electrónico (agrega QR, resumen y leyendas).
+    `nota`: la nota de crédito (fila de notas_credito con «documento») cuando se imprime la nota y no la venta."""
+    moneda = empresa.get("moneda") or "S/"
 
     def dibujar(t):
         _encabezado_ticket(t, empresa, logo)
         t.linea()
-        t.centrado(config.COMPROBANTES.get(venta["tipo"], "Comprobante").upper(), 1, True)
-        t.centrado(venta["documento"], 2, True)
-        if venta["estado"] == "anulada":
+        if electronico:
+            t.centrado(electronico["titulo"].upper(), 0.5, True)
+            if electronico.get("prueba"):
+                t.centrado("MODO DE PRUEBA - SIN VALOR TRIBUTARIO", -1, True)
+        else:
+            t.centrado(config.COMPROBANTES.get(venta["tipo"], "Comprobante").upper(), 1, True)
+        t.centrado(nota["documento"] if nota else venta["documento"], 2, True)
+        if venta["estado"] == "anulada" and not nota:
             t.centrado("*** ANULADA ***", 2, True)
         t.espacio(1)
-        t.par("Fecha:", fh_corta(venta["fecha"]), -0.5)
+        t.par("Fecha:", fh_corta(nota["fecha"] if nota else venta["fecha"]), -0.5)
+        if nota:
+            t.par("Modifica a:", venta["documento"], -0.5, True)
+            t.texto(f"Motivo: {electronico.get('motivo') if electronico else nota['motivo']} - "
+                    f"{nota['descripcion']}", -0.5)
         if venta.get("usuario"):
             t.par("Atendido por:", venta["usuario"], -0.5)
         cliente = venta.get("cliente_datos") or {}
@@ -236,24 +291,25 @@ def ticket(venta, empresa, logo=None, ancho=80):
         t.par("Descripción", "Importe", -0.5, True)
         for item in venta["items"]:
             t.texto(item["descripcion"], -0.5)
+            if item.get("series"):
+                t.texto(f"  S/N: {item['series']}", -1.5)
             detalle = f"  {cantidad(item['cantidad'])} {item['unidad']} x {_dinero(item['precio'])}"
             if item["descuento"]:
                 detalle += f"  (desc. {_dinero(item['descuento'])})"
             t.par(detalle, _dinero(item["total"]), -0.5)
         t.linea()
-        if venta["descuento"]:
-            t.par("Subtotal", f"{moneda} {_dinero(venta['subtotal'])}", -0.5)
-            t.par("Descuento", f"-{moneda} {_dinero(venta['descuento'])}", -0.5)
-        if pct and venta["impuesto"]:
-            t.par("Op. gravada", f"{moneda} {_dinero(venta['gravado'])}", -0.5)
-        if pct and venta["exonerado"]:
-            t.par("Op. exonerada", f"{moneda} {_dinero(venta['exonerado'])}", -0.5)
-        if pct and venta["impuesto"]:
-            t.par(f"{nombre_impuesto} ({pct:g} %)", f"{moneda} {_dinero(venta['impuesto'])}", -0.5)
-        t.par("TOTAL", f"{moneda} {_dinero(venta['total'])}", 3, True)
-        t.texto(f"SON: {en_letras(venta['total'], moneda)}", -1.5)
+        for etiqueta, monto in _lineas_totales(venta, empresa, electronico):
+            t.par(etiqueta, f"-{moneda} {_dinero(-monto)}" if monto < 0 else f"{moneda} {_dinero(monto)}", -0.5)
+        total = electronico["totales"]["total"] if electronico else venta["total"]
+        t.par("TOTAL", f"{moneda} {_dinero(total)}", 3, True)
+        t.texto(f"SON: {en_letras(total, moneda)}", -1.5)
         t.espacio(1)
-        for pago in [p for p in venta["pagos"] if p["tipo"] == "venta"]:
+        if electronico and not nota and venta["tipo"] == "factura":
+            t.par("Forma de pago:", electronico["forma_pago"], -0.5, True)
+            for cuota in electronico["cuotas"]:
+                t.par(f"  Cuota {cuota['numero']} · vence {fecha_corta(cuota['fecha'])}",
+                      f"{moneda} {_dinero(cuota['importe'])}", -1)
+        for pago in [] if nota else [p for p in venta["pagos"] if p["tipo"] == "venta"]:
             metodo = config.METODOS_PAGO.get(pago["metodo"], pago["metodo"])
             if pago["metodo"] == "efectivo" and pago["recibido"]:
                 t.par(f"{metodo} (recibido)", f"{moneda} {_dinero(pago['recibido'])}", -0.5)
@@ -262,17 +318,112 @@ def ticket(venta, empresa, logo=None, ancho=80):
                 t.par(f"{metodo}{referencia}", f"{moneda} {_dinero(pago['monto'])}", -0.5)
         if venta["vuelto"]:
             t.par("Vuelto", f"{moneda} {_dinero(venta['vuelto'])}", 0.5, True)
-        if venta["saldo"] > 0.004:
+        if venta["saldo"] > 0.004 and not nota:
             t.par("SALDO PENDIENTE (crédito)", f"{moneda} {_dinero(venta['saldo'])}", 0, True)
-        if venta.get("notas"):
+        if venta.get("notas") and not nota:
             t.espacio(1)
             t.texto(f"Nota: {venta['notas']}", -1)
+        for leyenda in (electronico or {}).get("leyendas", []):
+            t.espacio(0.5)
+            t.centrado(leyenda.upper(), -1.5, True)
         t.linea()
-        if empresa.get("ticket_mensaje"):
+        if empresa.get("ticket_mensaje") and not nota:
             t.centrado(empresa["ticket_mensaje"], 0, True)
-        if venta["tipo"] != "nota" and empresa.get("ticket_leyenda"):
+        if electronico:
+            _pie_electronico_ticket(t, electronico)
+        elif venta["tipo"] != "nota" and empresa.get("ticket_leyenda"):
             t.centrado(empresa["ticket_leyenda"], -1.5)
         t.centrado(f"{config.APP_NOMBRE}", -2)
+
+    return _renderizar_ticket(ancho, dibujar)
+
+
+def _pie_electronico_ticket(t, e):
+    if e["qr"] and e["informado"]:
+        t.espacio(1)
+        t.imagen(_qr_png(e["qr"]), 26 if t.ancho >= 70 else 22)
+    t.centrado(f"Representación impresa de la {e['titulo']}", -1.5)
+    if e["hash"]:
+        t.centrado(f"Resumen: {e['hash']}", -2)
+    if e["enlace"]:
+        t.centrado(f"Consúltalo en: {e['enlace']}", -2)
+    if not e["informado"]:
+        t.centrado("Comprobante pendiente de envío a SUNAT", -1, True)
+    t.espacio(1)
+
+
+# ── Restaurante ──
+
+def comanda(pedido, area, numero, items, empresa, ancho=80, anulados=None):
+    """Comanda para cocina o bar: letra grande, cantidades y notas bien visibles."""
+    from .utils import ahora
+
+    def dibujar(t):
+        t.centrado(f"{config.AREAS_PREPARACION.get(area, area).upper()} · COMANDA {numero}", 2, True)
+        t.centrado(pedido["titulo"], 4, True)
+        detalle = [f"{ahora():%H:%M}"]
+        if pedido.get("mozo"):
+            detalle.append(f"Mozo: {pedido['mozo']}")
+        if pedido.get("personas"):
+            detalle.append(f"{pedido['personas']} pers.")
+        t.centrado(" · ".join(detalle), 0)
+        t.linea(punteada=False)
+        for item in items:
+            t.texto(f"{cantidad(item['cantidad'])}  {item['descripcion']}", 3, True)
+            if item.get("notas"):
+                t.texto(f"     >> {item['notas']}", 1.5, True)
+            t.espacio(1)
+        for item in anulados or []:
+            t.texto(f"ANULADO: {cantidad(item['cantidad'])} {item['descripcion']}", 1.5, True)
+        if pedido.get("notas"):
+            t.linea()
+            t.texto(f"Nota: {pedido['notas']}", 0)
+        t.linea(punteada=False)
+        t.espacio(6)
+
+    return _renderizar_ticket(ancho, dibujar)
+
+
+def precuenta(pedido, empresa, logo=None, ancho=80, propina_pct=0.0):
+    """Pre-cuenta de una mesa: detalle de lo consumido y la propina sugerida. No es comprobante de pago."""
+    moneda = empresa.get("moneda") or "S/"
+
+    def dibujar(t):
+        _encabezado_ticket(t, empresa, logo)
+        t.linea()
+        t.centrado("PRE-CUENTA", 2, True)
+        t.centrado(pedido["titulo"], 0.5, True)
+        detalle = [fh_corta(pedido["apertura"])]
+        if pedido.get("mozo"):
+            detalle.append(f"Mozo: {pedido['mozo']}")
+        if pedido.get("personas"):
+            detalle.append(f"{pedido['personas']} personas")
+        t.centrado(" · ".join(detalle), -0.5)
+        t.linea()
+        agrupados = {}
+        for item in pedido["items"]:
+            if item["estado"] == "anulado" or item.get("venta_id"):
+                continue
+            clave = (item["descripcion"], item["precio"])
+            agrupados[clave] = agrupados.get(clave, 0) + item["cantidad"]
+        total = 0.0
+        for (descripcion, precio), cant in agrupados.items():
+            importe = redondear(cant * precio)
+            total += importe
+            t.texto(descripcion, -0.5)
+            t.par(f"  {cantidad(cant)} x {_dinero(precio)}", _dinero(importe), -0.5)
+        t.linea()
+        t.par("TOTAL", f"{moneda} {_dinero(total)}", 3, True)
+        if propina_pct:
+            propina = redondear(total * propina_pct / 100)
+            t.par(f"Propina sugerida ({propina_pct:g} %)", f"{moneda} {_dinero(propina)}", -0.5)
+            t.par("Total con propina", f"{moneda} {_dinero(total + propina)}", 0.5, True)
+        if pedido.get("personas") and pedido["personas"] > 1:
+            t.par(f"Entre {pedido['personas']} personas", f"{moneda} {_dinero(total / pedido['personas'])} c/u", -1)
+        t.linea()
+        t.centrado("Este documento no es un comprobante de pago.", -1.5, True)
+        t.centrado("Pide tu boleta o factura al pagar.", -1.5)
+        t.espacio(2)
 
     return _renderizar_ticket(ancho, dibujar)
 
@@ -335,7 +486,7 @@ def cierre_caja(resumen, empresa, logo=None, ancho=80):
 # ── A4: comprobante y cotización ──
 
 def documento_a4(titulo, numero, fecha, cliente, items, totales, empresa, logo=None, pagos=None, notas="",
-                 validez=None, anulada=False, vuelto=0.0, saldo=0.0):
+                 validez=None, anulada=False, vuelto=0.0, saldo=0.0, electronico=None, referencia=None):
     """Documento A4 con el recuadro del número (comprobante o cotización).
 
     items: [{"cantidad", "unidad", "descripcion", "precio", "descuento", "total"}]
@@ -344,7 +495,6 @@ def documento_a4(titulo, numero, fecha, cliente, items, totales, empresa, logo=N
     from fpdf.fonts import FontFace
 
     moneda = empresa.get("moneda") or "S/"
-    pct = float(empresa.get("impuesto_pct") or 0)
     pdf = FPDF(unit="mm", format="A4")
     fuente, limpio = _preparar(pdf)
     pdf.set_margins(14, 12, 14)
@@ -406,6 +556,12 @@ def documento_a4(titulo, numero, fecha, cliente, items, totales, empresa, logo=N
     filas.append(("Fecha de emisión", fecha))
     if validez:
         filas.append(("Válida hasta", validez))
+    for etiqueta, valor in referencia or []:
+        filas.append((etiqueta, valor))
+    if electronico and electronico.get("cuotas") is not None and not referencia and titulo.lower().startswith("fact"):
+        filas.append(("Forma de pago", electronico["forma_pago"] + "".join(
+            f" · cuota {c['numero']}: {moneda} {_dinero(c['importe'])} al {fecha_corta(c['fecha'])}"
+            for c in electronico["cuotas"])))
     for etiqueta, valor in filas:
         pdf.set_x(16)
         pdf.set_font(fuente, "B", 9)
@@ -437,15 +593,9 @@ def documento_a4(titulo, numero, fecha, cliente, items, totales, empresa, logo=N
     pdf.ln(3)
 
     # Totales
-    lineas = []
-    if totales.get("descuento"):
-        lineas += [("Subtotal", totales["subtotal"]), ("Descuento", -totales["descuento"])]
-    if pct and totales.get("impuesto"):
-        lineas.append(("Op. gravada", totales["gravado"]))
-    if pct and totales.get("exonerado"):
-        lineas.append(("Op. exonerada", totales["exonerado"]))
-    if pct and totales.get("impuesto"):
-        lineas.append((f"{empresa.get('impuesto_nombre') or 'IGV'} ({pct:g} %)", totales["impuesto"]))
+    lineas = _lineas_totales(totales, empresa, electronico)
+    if electronico:
+        totales = dict(totales, total=electronico["totales"]["total"])
     y_totales = pdf.get_y()
     for etiqueta, valor in lineas:
         pdf.set_x(130)
@@ -484,23 +634,59 @@ def documento_a4(titulo, numero, fecha, cliente, items, totales, empresa, logo=N
         pdf.set_font(fuente, "", 8.5)
         pdf.multi_cell(0, 4.6, limpio(notas), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(3)
+    if electronico:
+        for leyenda in electronico.get("leyendas", []):
+            pdf.set_font(fuente, "B", 8.5)
+            pdf.multi_cell(0, 4.6, limpio(leyenda.upper()), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+        y_qr = pdf.get_y()
+        x_texto = 14
+        if electronico["qr"] and electronico["informado"]:
+            pdf.image(io.BytesIO(_qr_png(electronico["qr"], 6)), x=14, y=y_qr, w=28, h=28)
+            x_texto = 46
+        pdf.set_xy(x_texto, y_qr + 2)
+        pdf.set_font(fuente, "B", 8.5)
+        pdf.multi_cell(0, 4.4, limpio(f"Representación impresa de la {electronico['titulo']}"), new_x="LMARGIN",
+                       new_y="NEXT")
+        pdf.set_font(fuente, "", 8)
+        detalles = []
+        if electronico.get("prueba"):
+            detalles.append("MODO DE PRUEBA: este comprobante no se envió a SUNAT y no tiene valor tributario.")
+        if electronico["hash"]:
+            detalles.append(f"Valor resumen: {electronico['hash']}")
+        if electronico["enlace"]:
+            detalles.append(f"Consúltalo en: {electronico['enlace']}")
+        if not electronico["informado"]:
+            detalles.append("Comprobante pendiente de envío a SUNAT.")
+        for detalle in detalles:
+            pdf.set_x(x_texto)
+            pdf.multi_cell(0, 4.2, limpio(detalle), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_y(max(pdf.get_y(), y_qr + (30 if x_texto > 14 else 0)) + 2)
     pdf.set_font(fuente, "", 8)
     pdf.set_text_color(110, 110, 120)
-    if empresa.get("ticket_mensaje"):
+    if empresa.get("ticket_mensaje") and not referencia:
         pdf.multi_cell(0, 4.4, limpio(empresa["ticket_mensaje"]), align="C", new_x="LMARGIN", new_y="NEXT")
-    if titulo.lower() not in ("nota de venta", "cotización") and empresa.get("ticket_leyenda"):
+    if titulo.lower() not in ("nota de venta", "cotización") and empresa.get("ticket_leyenda") and not electronico:
         pdf.multi_cell(0, 4.4, limpio(empresa["ticket_leyenda"]), align="C", new_x="LMARGIN", new_y="NEXT")
     return bytes(pdf.output())
 
 
-def comprobante_a4(venta, empresa, logo=None):
-    items = [{"cantidad": i["cantidad"], "unidad": i["unidad"], "descripcion": i["descripcion"], "precio": i["precio"],
-              "descuento": i["descuento"], "total": i["total"]} for i in venta["items"]]
-    return documento_a4(config.COMPROBANTES.get(venta["tipo"], "Comprobante"), venta["documento"],
+def comprobante_a4(venta, empresa, logo=None, electronico=None, nota=None):
+    items = [{"cantidad": i["cantidad"], "unidad": i["unidad"],
+              "descripcion": i["descripcion"] + (f" (S/N: {i['series']})" if i.get("series") else ""),
+              "precio": i["precio"], "descuento": i["descuento"], "total": i["total"]} for i in venta["items"]]
+    titulo = electronico["titulo"] if electronico else config.COMPROBANTES.get(venta["tipo"], "Comprobante")
+    if nota:
+        motivo = (electronico or {}).get("motivo") or nota["motivo"]
+        return documento_a4(titulo, nota["documento"], fh_corta(nota["fecha"]), venta.get("cliente_datos"), items,
+                            venta, empresa, logo, electronico=electronico,
+                            referencia=[("Modifica a", venta["documento"]),
+                                        ("Motivo", f"{motivo} - {nota['descripcion']}")])
+    return documento_a4(titulo, venta["documento"],
                         fh_corta(venta["fecha"]), venta.get("cliente_datos"), items, venta, empresa, logo,
                         pagos=[p for p in venta["pagos"] if p["tipo"] == "venta" and not p["anulado"]],
                         notas=venta.get("notas") or "", anulada=venta["estado"] == "anulada", vuelto=venta["vuelto"],
-                        saldo=venta["saldo"])
+                        saldo=venta["saldo"], electronico=electronico)
 
 
 def cotizacion(items, totales, cliente, empresa, logo=None, numero="", fecha=None, validez=None, notas=""):
@@ -514,12 +700,12 @@ def cotizacion(items, totales, cliente, empresa, logo=None, numero="", fecha=Non
                         validez=fecha_corta(validez))
 
 
-def comprobante(venta, empresa, logo=None):
+def comprobante(venta, empresa, logo=None, electronico=None, nota=None):
     """El comprobante en el formato elegido en Ajustes (ticket de 80/58 mm o A4)."""
     ancho = int(empresa.get("ticket_ancho") or 0)
     if ancho in (58, 80):
-        return ticket(venta, empresa, logo, ancho)
-    return comprobante_a4(venta, empresa, logo)
+        return ticket(venta, empresa, logo, ancho, electronico, nota)
+    return comprobante_a4(venta, empresa, logo, electronico, nota)
 
 
 # ── Etiquetas ──

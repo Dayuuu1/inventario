@@ -2,8 +2,8 @@
 
 import flet as ft
 
-from nucleo import config
-from nucleo.utils import fh_desde, iniciales
+from nucleo import config, red, sunat
+from nucleo.utils import fecha_corta, fh_desde, iniciales
 
 from . import estilo
 from .app import ANCHO_LATERAL, SECCIONES
@@ -28,9 +28,25 @@ class Shell:
         self.items = {}
         self.zonas = {}                 # componentes que explica el recorrido general (guia.py)
         self.y_menu = {}                # altura aproximada de cada ítem del menú (para ubicar la tarjeta de la guía)
-        self.area = ft.Container(expand=True, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW)
+        # Cada vista entra con un fundido suave (las vistas llevan una clave propia para que se note el cambio).
+        self.transicion = ft.AnimatedSwitcher(ft.Container(), transition=ft.AnimatedSwitcherTransition.FADE,
+                                              duration=240, reverse_duration=120,
+                                              switch_in_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                                              switch_out_curve=ft.AnimationCurve.EASE_IN, expand=True)
+        self.area = ft.Container(self.transicion, expand=True, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW)
         self.caja_punto = estilo.punto(estilo.GRIS)
         self.caja_texto = ft.Text("", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.sunat_icono = ft.Icon(ft.Icons.CLOUD_DONE_OUTLINED, size=14)
+        self.sunat_texto = ft.Text("", size=11.5, weight=ft.FontWeight.W_600)
+        self.red_texto = ft.Text("", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.red_chip = ft.Container(ft.Row([ft.Icon(ft.Icons.LAN_OUTLINED, size=13, color=estilo.VERDE),
+                                             self.red_texto], spacing=5, tight=True), visible=False,
+                                     on_click=accion(self._ver_red), ink=True, border_radius=6,
+                                     padding=ft.Padding.symmetric(horizontal=6, vertical=2))
+        self.sunat_chip = ft.Container(ft.Row([self.sunat_icono, self.sunat_texto], spacing=5, tight=True),
+                                       padding=ft.Padding.symmetric(horizontal=8, vertical=2), border_radius=6,
+                                       on_click=accion(app.ir, "electronicos"), visible=False, ink=True,
+                                       tooltip="Comprobantes electrónicos: ver la cola de envío a SUNAT")
         almacen = app.db.almacen(app.db.almacen_de_venta())
         barra_estado = ft.Container(
             height=28, bgcolor=ft.Colors.SURFACE, padding=ft.Padding.only(left=6, right=16),
@@ -38,10 +54,13 @@ class Shell:
             content=ft.Row([
                 estilo.zona(self.zonas, "ayuda", self._menu_ayuda()),
                 ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
-                self.caja_punto, self.caja_texto, ft.Container(expand=True),
+                self.caja_punto, self.caja_texto,
+                ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
+                self.sunat_chip, ft.Container(expand=True),
                 ft.Icon(ft.Icons.WAREHOUSE_OUTLINED, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                 estilo.secundario(f"Vende desde: {almacen['nombre'] if almacen else '—'}", 11.5),
                 ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
+                self.red_chip,
                 estilo.secundario(f"Equipo: {config.TERMINAL}", 11.5),
                 ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
                 estilo.secundario(f"{config.APP_NOMBRE} {config.APP_VERSION}", 11.5),
@@ -72,8 +91,9 @@ class Shell:
         # Alturas aproximadas (cabecera de 72 px u 88 si el nombre ocupa dos líneas; títulos de grupo de 30 px e
         # ítems de 40, separados por 2): solo sirven para poner la tarjeta de la guía junto al ítem que explica.
         y = 88 if len(ajustes.get("empresa_nombre") or config.APP_NOMBRE) > 18 else 72
+        con_sunat = bool(ajustes.get("sunat_activo")) or bool(app.db._valor("SELECT 1 FROM cpe LIMIT 1"))
         for clave, texto_, icono, icono_activo, grupo in SECCIONES:
-            if not app.puede(clave):
+            if not app.disponible(clave) or clave == "electronicos" and not con_sunat:
                 continue
             if grupo != grupo_actual and grupo:
                 y += 30
@@ -94,7 +114,7 @@ class Shell:
                    alignment=ft.MainAxisAlignment.CENTER),
             bgcolor=Marca.boton, border_radius=10, height=42, on_click=accion(app.ir, "vender"), ink=True,
             tooltip="Ir al punto de venta (F1)", margin=ft.Margin.symmetric(horizontal=14),
-            visible=app.puede("vender"))
+            visible=app.disponible("vender"))
         self.zonas["nueva_venta"] = vender
 
         usuario = app.usuario
@@ -201,7 +221,7 @@ class Shell:
             icono_c.color = "#FFFFFF" if activo else Marca.lateral_texto
             texto_c.color = "#FFFFFF" if activo else Marca.lateral_texto
             texto_c.weight = ft.FontWeight.W_600 if activo else ft.FontWeight.W_500
-        self.area.content = contenido
+        self.transicion.content = contenido
 
     def actualizar_estado(self):
         caja = self.app.caja()
@@ -212,7 +232,48 @@ class Shell:
         else:
             self.caja_punto.bgcolor = estilo.GRIS
             self.caja_texto.value = "Caja cerrada"
-        actualizar(self.caja_punto, self.caja_texto)
+        self._estado_sunat()
+        self._estado_red()
+        actualizar(self.caja_punto, self.caja_texto, self.sunat_chip, self.red_chip)
+
+    def _estado_red(self):
+        db = self.app.db
+        servidor = red.servidor_activo()
+        if db.remota:
+            self.red_texto.value = f"Conectada a {db._con.info.get('nombre', '') or db._con.servidor}"
+        elif servidor is not None:
+            n = len(servidor.terminales())
+            self.red_texto.value = "PC principal · " + (f"{n} terminal{'es' if n != 1 else ''} conectada"
+                                                         f"{'s' if n != 1 else ''}" if n else "sin terminales")
+        self.red_chip.visible = db.remota or servidor is not None
+
+    def _ver_red(self):
+        if self.app.puede("ajustes"):
+            self.app.ir("ajustes")
+            vista = self.app.secciones.get("ajustes")
+            if vista:
+                vista.mostrar("red")
+
+    def _estado_sunat(self):
+        ajustes = self.app.ajustes
+        self.sunat_chip.visible = sunat.activo(ajustes) and self.app.puede("electronicos")
+        if not self.sunat_chip.visible:
+            return
+        r = sunat.contar(self.app.db)
+        if r["con_problemas"]:
+            color, icono = estilo.ROJO, ft.Icons.ERROR_OUTLINE
+            texto_ = f"SUNAT: {r['con_problemas']} con problemas"
+        elif r["por_enviar"]:
+            color, icono = estilo.AMBAR, ft.Icons.CLOUD_UPLOAD_OUTLINED
+            texto_ = f"SUNAT: {r['por_enviar']} por enviar" + (
+                f" (hasta el {fecha_corta(r['primer_vencimiento'])})" if r["primer_vencimiento"] else "")
+        else:
+            color, icono = estilo.VERDE, ft.Icons.CLOUD_DONE_OUTLINED
+            texto_ = "SUNAT al día"
+        if ajustes.get("sunat_proveedor") == "prueba":
+            texto_ += " · modo de prueba"
+        self.sunat_icono.name, self.sunat_icono.color = icono, color
+        self.sunat_texto.value, self.sunat_texto.color = texto_, color
 
     def _cambiar_contrasena(self):
         from .acceso import dialogo_cambiar_contrasena

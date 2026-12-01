@@ -1,16 +1,21 @@
 """Ventas y caja.
 
-- calcular(): totales del carrito con descuento por ítem y global, e impuesto incluido o agregado al precio.
+- calcular(): totales del carrito con descuento por ítem y global, impuesto incluido o agregado al precio y el
+  ICBPER de las bolsas de plástico (se suma aparte y no lleva descuento).
 - registrar_venta(): en una sola transacción numera el comprobante, descuenta el stock (kardex, lotes FEFO),
   guarda el costo de lo vendido y los pagos. Lo que no se paga queda como saldo del cliente (venta al crédito).
 - anular_venta(): devuelve el stock con el mismo costo y los mismos lotes, anula los pagos y, si el dinero ya
   salió de una caja cerrada, lo registra como egreso de la caja abierta.
 - La caja: apertura con monto inicial, ingresos y egresos, y el cierre con arqueo (esperado vs contado).
+- Platos con receta (restaurante): al venderlos se descuentan sus insumos del kardex (venta_insumos) y el costo de la
+  venta es el de esos insumos; la anulación los devuelve. Un insumo puede quedar en negativo: no frena la venta.
+- Con la facturación electrónica activa, las boletas y facturas se validan según SUNAT y entran a la cola de envío
+  (tabla cpe, ver sunat.py); ya no se anulan aquí sino con nota de crédito o comunicación de baja.
 """
 
 import json
 
-from . import config, inventario
+from . import config, inventario, rubros
 from .basedatos import NoPermitido
 from .utils import ahora, documento_venta, fh_texto, redondear
 
@@ -23,8 +28,20 @@ def importe_item(item):
     return redondear(float(item["cantidad"]) * float(item["precio"]) - float(item.get("descuento") or 0))
 
 
+def tasa_venta(ajustes):
+    """Tasa del impuesto en las ventas: 0 con la exoneración de la Amazonía (Ley 27037), aunque el negocio tenga
+    configurado el IGV para sus compras."""
+    return 0.0 if ajustes.get("sunat_amazonia") else float(ajustes.get("impuesto_pct") or 0)
+
+
+def icbper_linea(cantidad, factor, es_bolsa, monto):
+    """ICBPER de una línea: monto por bolsa × bolsas (una presentación «paquete x 50» son 50 bolsas)."""
+    return redondear(float(cantidad) * float(factor or 1) * float(monto or 0)) if es_bolsa else 0.0
+
+
 def calcular(items, descuento=0.0, pct=18.0, incluye=True):
-    """Totales de una venta. `items`: [{"cantidad", "precio", "descuento", "impuesto"}]."""
+    """Totales de una venta. `items`: [{"cantidad", "precio", "descuento", "impuesto", "icbper"}]; «icbper» es el
+    impuesto a las bolsas de la línea (icbper_linea), que se suma al total."""
     importes = [importe_item(i) for i in items]
     subtotal = redondear(sum(importes))
     descuento = min(max(0.0, redondear(descuento or 0)), max(0.0, subtotal))
@@ -45,8 +62,9 @@ def calcular(items, descuento=0.0, pct=18.0, incluye=True):
         impuesto = redondear(afecto * tasa)
         exonerado = redondear(neto - afecto)
         total = redondear(neto + impuesto)
+    icbper = redondear(sum(float(i.get("icbper") or 0) for i in items))
     return {"importes": importes, "subtotal": subtotal, "descuento": descuento, "gravado": gravado,
-            "exonerado": exonerado, "impuesto": impuesto, "total": total}
+            "exonerado": exonerado, "impuesto": impuesto, "icbper": icbper, "total": redondear(total + icbper)}
 
 
 def precio_para(producto, cantidad_base, presentacion=None):
@@ -89,12 +107,14 @@ def fijar_correlativo(db, serie, siguiente):
 # ── Registrar ──
 
 def registrar_venta(db, items, pagos, cliente_id=config.CLIENTE_VARIOS, tipo="nota", usuario=None, almacen_id=None,
-                    caja_id=None, descuento=0.0, notas="", ajustes=None, fecha=None):
+                    caja_id=None, descuento=0.0, notas="", ajustes=None, fecha=None, vence=None):
     """Registra la venta y devuelve su id.
 
     items: [{"producto_id", "descripcion", "unidad", "factor", "cantidad", "precio", "descuento", "impuesto"}]
     pagos: [{"metodo", "monto", "recibido", "referencia"}] — «credito» no es un pago: deja el saldo pendiente.
+    vence: fecha de pago del saldo (la factura electrónica al crédito la exige).
     """
+    from . import sunat
     ajustes = ajustes or db.ajustes()
     if not items:
         raise ValueError("La venta no tiene productos")
@@ -107,7 +127,12 @@ def registrar_venta(db, items, pagos, cliente_id=config.CLIENTE_VARIOS, tipo="no
             raise ValueError(f"Precio o descuento no válido en «{item['descripcion']}»")
         if importe_item(item) < 0:
             raise ValueError(f"El descuento de «{item['descripcion']}» supera su importe")
-    totales = calcular(items, descuento, ajustes.get("impuesto_pct"), ajustes.get("precios_incluyen_impuesto"))
+    _validar_series(db, items, ajustes)
+    # El ICBPER sale de la ficha del producto, no de lo que mande la pantalla.
+    bolsas = {f["id"] for f in db._consultar("SELECT id FROM productos WHERE icbper = 1")}
+    items = [dict(i, icbper=icbper_linea(i["cantidad"], i.get("factor"), i["producto_id"] in bolsas,
+                                         ajustes.get("icbper_monto"))) for i in items]
+    totales = calcular(items, descuento, tasa_venta(ajustes), ajustes.get("precios_incluyen_impuesto"))
     total = totales["total"]
 
     # Pagos: lo entregado en efectivo de más es vuelto.
@@ -143,6 +168,9 @@ def registrar_venta(db, items, pagos, cliente_id=config.CLIENTE_VARIOS, tipo="no
                              f"{limite:,.2f}; ya debe {cliente['saldo']:,.2f})")
     if tipo == "factura" and (cliente["tipo_doc"] != "RUC" or len(cliente["num_doc"] or "") != 11):
         raise ValueError("La factura necesita un cliente con RUC")
+    electronico = sunat.es_electronico(tipo, ajustes)
+    if electronico:
+        sunat.validar_venta(tipo, cliente, total, saldo, vence, ajustes)
     if ajustes.get("exigir_caja_abierta") and not caja_id:
         raise ValueError("Abre la caja antes de vender")
     almacen_id = almacen_id or db.almacen_de_venta()
@@ -155,12 +183,13 @@ def registrar_venta(db, items, pagos, cliente_id=config.CLIENTE_VARIOS, tipo="no
         documento = documento_venta(serie, numero)
         venta_id = con.execute(
             "INSERT INTO ventas (tipo, serie, numero, fecha, cliente_id, almacen_id, caja_id, usuario, subtotal, "
-            "descuento, gravado, exonerado, impuesto, total, pagado, saldo, vuelto, notas) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "descuento, gravado, exonerado, impuesto, icbper, total, pagado, saldo, vuelto, vence, notas) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tipo, serie, numero, momento, cliente["id"], almacen_id, caja_id, usuario, totales["subtotal"],
-             totales["descuento"], totales["gravado"], totales["exonerado"], totales["impuesto"], total, pagado, saldo,
-             vuelto, notas or "")).lastrowid
+             totales["descuento"], totales["gravado"], totales["exonerado"], totales["impuesto"], totales["icbper"],
+             total, pagado, saldo, vuelto, str(vence) if vence and saldo > EPS else None, notas or "")).lastrowid
         costo_total = 0.0
+        recetas = _recetas(con, {i["producto_id"] for i in items})
         for item, importe in zip(items, totales["importes"]):
             factor = float(item.get("factor") or 1)
             base = float(item["cantidad"]) * factor
@@ -169,26 +198,36 @@ def registrar_venta(db, items, pagos, cliente_id=config.CLIENTE_VARIOS, tipo="no
                                       permitir_negativo=permitir_negativo)
             if partes:
                 costo = sum(p["costo"] * -p["cantidad"] for p in partes) / base
+            elif item["producto_id"] in recetas:   # plato: el costo de los insumos que consume
+                costo = _consumir_receta(con, venta_id, item, base, recetas[item["producto_id"]], almacen_id,
+                                         documento, usuario, momento) / base
             else:  # servicio: su costo de referencia
                 costo = con.execute("SELECT costo FROM productos WHERE id = ?", (item["producto_id"],)).fetchone()[0]
             costo_total += costo * base
             con.execute(
                 "INSERT INTO venta_items (venta_id, producto_id, descripcion, unidad, factor, cantidad, precio, "
-                "descuento, total, costo, impuesto, lotes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "descuento, total, costo, impuesto, lotes, icbper, series) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?)",
                 (venta_id, item["producto_id"], item["descripcion"], item.get("unidad") or "UND", factor,
                  float(item["cantidad"]), float(item["precio"]), float(item.get("descuento") or 0), importe,
-                 redondear(costo, 6), item.get("impuesto") or "gravado", inventario.lotes_de_movimientos(partes)))
+                 redondear(costo, 6), item.get("impuesto") or "gravado", inventario.lotes_de_movimientos(partes),
+                 item["icbper"], ", ".join(rubros.series_de(item))))
         con.execute("UPDATE ventas SET costo = ? WHERE id = ?", (redondear(costo_total), venta_id))
         for p in reales:
             con.execute("INSERT INTO pagos (venta_id, cliente_id, fecha, metodo, monto, recibido, referencia, tipo, "
                         "caja_id, usuario) VALUES (?, ?, ?, ?, ?, ?, ?, 'venta', ?, ?)",
                         (venta_id, cliente["id"], momento, p["metodo"], p["monto"], p.get("recibido") or 0,
                          (p.get("referencia") or "").strip(), caja_id, usuario))
+        if electronico:   # entra a la cola de envío en la misma transacción: no hay venta sin su comprobante
+            sunat.encolar(con, "venta", venta_id, tipo, serie, numero, momento)
     return venta_id
 
 
 def anular_venta(db, venta_id, usuario, motivo, caja_actual=None):
-    """Anula la venta: devuelve el stock, anula los pagos y deja constancia de quién y por qué."""
+    """Anula la venta: devuelve el stock, anula los pagos y deja constancia de quién y por qué.
+
+    Un comprobante electrónico ya informado (o en cola para informarse) no se anula aquí: necesita una nota de
+    crédito o una comunicación de baja (sunat.py). Si SUNAT lo rechazó o quedó con error sin llegar a enviarse, sí."""
     if len((motivo or "").strip()) < 5:
         raise ValueError("Escribe el motivo de la anulación")
     venta = obtener(db, venta_id)
@@ -196,32 +235,112 @@ def anular_venta(db, venta_id, usuario, motivo, caja_actual=None):
         raise ValueError("La venta no existe")
     if venta["estado"] == "anulada":
         raise NoPermitido("La venta ya está anulada")
-    momento = fh_texto(ahora())
+    if venta.get("sunat_estado") in ("pendiente", "enviado", "aceptado", "observado"):
+        raise NoPermitido("Es un comprobante electrónico: anúlalo con una nota de crédito o una comunicación de baja")
     with db.transaccion() as con:
-        for item in venta["items"]:
-            base = item["cantidad"] * item["factor"]
-            devuelto = 0.0
-            for lote, vence, cant in json.loads(item["lotes"]) if item["lotes"] else []:
-                inventario.mover(con, item["producto_id"], venta["almacen_id"], cant, "anulacion_venta",
-                                 costo=item["costo"], documento=venta["documento"], origen="venta", origen_id=venta_id,
-                                 lote=lote, vence=vence, usuario=usuario, detalle=motivo, fecha=momento)
-                devuelto += cant
-            if base - devuelto > 1e-9:
-                inventario.mover(con, item["producto_id"], venta["almacen_id"], base - devuelto, "anulacion_venta",
-                                 costo=item["costo"], documento=venta["documento"], origen="venta",
-                                 origen_id=venta_id, usuario=usuario, detalle=motivo, fecha=momento)
-        # El efectivo cobrado en una caja que ya se cerró sale ahora de la caja abierta.
-        abierta = caja_actual["id"] if caja_actual else None
-        devolver = sum(p["monto"] for p in venta["pagos"] if not p["anulado"] and p["metodo"] == "efectivo"
-                       and p["caja_id"] != abierta)
-        con.execute("UPDATE pagos SET anulado = 1 WHERE venta_id = ?", (venta_id,))
-        con.execute("UPDATE ventas SET estado = 'anulada', anulada = ?, anulada_por = ?, motivo_anulacion = ?, "
-                    "saldo = 0 WHERE id = ?", (momento, usuario, motivo.strip(), venta_id))
-        if abierta and devolver > EPS:
-            con.execute("INSERT INTO caja_movimientos (caja_id, fecha, tipo, concepto, monto, detalle, usuario) "
-                        "VALUES (?, ?, 'egreso', ?, ?, ?, ?)", (abierta, momento, "Devolución por anulación",
-                                                               redondear(devolver), venta["documento"], usuario))
+        anular_en(con, venta, usuario, motivo, caja_actual)
     return venta
+
+
+def _validar_series(db, items, ajustes):
+    """Los productos que piden serie o IMEI deben traer una por unidad, sin repetir y sin vender antes."""
+    if "series" not in config.modulos_activos(ajustes):
+        return
+    ids = {i["producto_id"] for i in items}
+    productos = {f["id"]: f for f in db._consultar(
+        f"SELECT id, nombre, atributos FROM productos WHERE id IN ({', '.join('?' * len(ids))})", list(ids))}
+    vistas = set()
+    for item in items:
+        producto = productos.get(item["producto_id"])
+        series = rubros.series_de(item)
+        if not producto or not rubros.requiere_serie(producto, ajustes):
+            continue
+        unidades = float(item["cantidad"]) * float(item.get("factor") or 1)
+        if len(series) != round(unidades) or abs(unidades - round(unidades)) > 1e-9:
+            raise ValueError(f"Indica {plural_series(unidades)} de «{item['descripcion']}» (uno por unidad)")
+        for serie in series:
+            if serie.upper() in vistas:
+                raise ValueError(f"La serie {serie} está repetida en la venta")
+            vistas.add(serie.upper())
+            vendida = rubros.serie_vendida(db, serie, item["producto_id"])
+            if vendida:
+                raise ValueError(f"La serie {serie} ya se vendió en {vendida}")
+
+
+def plural_series(n):
+    n = int(round(n))
+    return "el número de serie o IMEI" if n == 1 else f"los {n} números de serie o IMEI"
+
+
+def _recetas(con, producto_ids):
+    """{plato: [(insumo_id, cantidad por plato)]} de los productos indicados que tienen receta."""
+    if not producto_ids:
+        return {}
+    marcas = ", ".join("?" * len(producto_ids))
+    recetas = {}
+    for fila in con.execute(f"SELECT producto_id, insumo_id, cantidad FROM recetas WHERE producto_id IN ({marcas})",
+                            list(producto_ids)):
+        recetas.setdefault(fila[0], []).append((fila[1], fila[2]))
+    return recetas
+
+
+def _consumir_receta(con, venta_id, item, platos, receta, almacen_id, documento, usuario, momento):
+    """Saca del stock los insumos de `platos` unidades del plato. Devuelve el costo total consumido."""
+    costo_total = 0.0
+    for insumo_id, por_plato in receta:
+        cantidad_ = por_plato * platos
+        partes = inventario.mover(con, insumo_id, almacen_id, -cantidad_, "venta", documento=documento,
+                                  origen="venta", origen_id=venta_id, usuario=usuario, fecha=momento,
+                                  detalle=f"Receta: {item['descripcion']}", permitir_negativo=True)
+        if not partes:
+            continue
+        costo = sum(p["costo"] * -p["cantidad"] for p in partes)
+        costo_total += costo
+        con.execute("INSERT INTO venta_insumos (venta_id, insumo_id, cantidad, costo, lotes, plato) VALUES "
+                    "(?, ?, ?, ?, ?, ?)", (venta_id, insumo_id, cantidad_, redondear(costo / cantidad_, 6),
+                                           inventario.lotes_de_movimientos(partes), item["descripcion"]))
+    return costo_total
+
+
+def anular_en(con, venta, usuario, motivo, caja_actual=None):
+    """La anulación dentro de una transacción ya abierta (también la usan las notas de crédito y las bajas)."""
+    venta_id = venta["id"]
+    momento = fh_texto(ahora())
+    for insumo in con.execute("SELECT * FROM venta_insumos WHERE venta_id = ?", (venta_id,)).fetchall():
+        devuelto = 0.0
+        for lote, vence, cant in json.loads(insumo["lotes"]) if insumo["lotes"] else []:
+            inventario.mover(con, insumo["insumo_id"], venta["almacen_id"], cant, "anulacion_venta",
+                             costo=insumo["costo"], documento=venta["documento"], origen="venta", origen_id=venta_id,
+                             lote=lote, vence=vence, usuario=usuario, detalle=f"Receta: {insumo['plato']}",
+                             fecha=momento)
+            devuelto += cant
+        if insumo["cantidad"] - devuelto > 1e-9:
+            inventario.mover(con, insumo["insumo_id"], venta["almacen_id"], insumo["cantidad"] - devuelto,
+                             "anulacion_venta", costo=insumo["costo"], documento=venta["documento"], origen="venta",
+                             origen_id=venta_id, usuario=usuario, detalle=f"Receta: {insumo['plato']}", fecha=momento)
+    for item in venta["items"]:
+        base = item["cantidad"] * item["factor"]
+        devuelto = 0.0
+        for lote, vence, cant in json.loads(item["lotes"]) if item["lotes"] else []:
+            inventario.mover(con, item["producto_id"], venta["almacen_id"], cant, "anulacion_venta",
+                             costo=item["costo"], documento=venta["documento"], origen="venta", origen_id=venta_id,
+                             lote=lote, vence=vence, usuario=usuario, detalle=motivo, fecha=momento)
+            devuelto += cant
+        if base - devuelto > 1e-9:
+            inventario.mover(con, item["producto_id"], venta["almacen_id"], base - devuelto, "anulacion_venta",
+                             costo=item["costo"], documento=venta["documento"], origen="venta",
+                             origen_id=venta_id, usuario=usuario, detalle=motivo, fecha=momento)
+    # El efectivo cobrado en una caja que ya se cerró sale ahora de la caja abierta.
+    abierta = caja_actual["id"] if caja_actual else None
+    devolver = sum(p["monto"] for p in venta["pagos"] if not p["anulado"] and p["metodo"] == "efectivo"
+                   and p["caja_id"] != abierta)
+    con.execute("UPDATE pagos SET anulado = 1 WHERE venta_id = ?", (venta_id,))
+    con.execute("UPDATE ventas SET estado = 'anulada', anulada = ?, anulada_por = ?, motivo_anulacion = ?, "
+                "saldo = 0 WHERE id = ?", (momento, usuario, motivo.strip(), venta_id))
+    if abierta and devolver > EPS:
+        con.execute("INSERT INTO caja_movimientos (caja_id, fecha, tipo, concepto, monto, detalle, usuario) "
+                    "VALUES (?, ?, 'egreso', ?, ?, ?, ?)", (abierta, momento, "Devolución por anulación",
+                                                           redondear(devolver), venta["documento"], usuario))
 
 
 def cobrar(db, cliente_id, monto, metodo, usuario=None, caja_id=None, referencia="", venta_id=None):
@@ -262,8 +381,10 @@ def cobrar(db, cliente_id, monto, metodo, usuario=None, caja_id=None, referencia
 _SELECT_VENTA = (
     "SELECT v.*, c.nombre AS cliente, c.tipo_doc AS cliente_tipo_doc, c.num_doc AS cliente_doc, "
     "(SELECT GROUP_CONCAT(DISTINCT pg.metodo) FROM pagos pg WHERE pg.venta_id = v.id AND pg.tipo = 'venta') AS metodos, "
-    "(SELECT COUNT(*) FROM venta_items i WHERE i.venta_id = v.id) AS items "
-    "FROM ventas v JOIN clientes c ON c.id = v.cliente_id ")
+    "(SELECT COUNT(*) FROM venta_items i WHERE i.venta_id = v.id) AS items, "
+    "e.estado AS sunat_estado, e.baja_estado AS sunat_baja "
+    "FROM ventas v JOIN clientes c ON c.id = v.cliente_id "
+    "LEFT JOIN cpe e ON e.origen = 'venta' AND e.origen_id = v.id ")
 
 
 def _con_documento(fila):
@@ -302,8 +423,9 @@ def obtener(db, venta_id):
     if not venta:
         return None
     _con_documento(venta)
-    venta["items"] = db._consultar("SELECT i.*, p.codigo, p.barras FROM venta_items i JOIN productos p ON "
-                                   "p.id = i.producto_id WHERE i.venta_id = ? ORDER BY i.id", (venta_id,))
+    venta["items"] = db._consultar("SELECT i.*, p.codigo, p.barras, p.codigo_sunat, p.unidad AS unidad_producto "
+                                   "FROM venta_items i JOIN productos p ON p.id = i.producto_id WHERE i.venta_id = ? "
+                                   "ORDER BY i.id", (venta_id,))
     venta["pagos"] = db._consultar("SELECT * FROM pagos WHERE venta_id = ? ORDER BY id", (venta_id,))
     venta["cliente_datos"] = db.cliente(venta["cliente_id"])
     return venta

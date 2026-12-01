@@ -22,7 +22,9 @@ from . import config
 from .seguridad import hash_contrasena, verificar_contrasena
 from .utils import ahora, fh_desde, fh_texto
 
-VERSION_ESQUEMA = 1
+VERSION_ESQUEMA = 5   # 2: SUNAT · 3: restaurante · 4: red · 5: tallas y colores, datos del rubro, series, listas
+# Ajustes que cada PC tiene propios (cada caja su impresora y su almacén); se guardan como «clave@EQUIPO».
+AJUSTES_DEL_EQUIPO = {"almacen_venta", "ticket_ancho", "ticket_abrir", "login_ultimo_usuario"}
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS ajustes (
@@ -52,7 +54,8 @@ CREATE TABLE IF NOT EXISTS bitacora (
     fecha   TEXT NOT NULL,
     usuario TEXT,
     accion  TEXT NOT NULL,
-    detalle TEXT DEFAULT ''
+    detalle TEXT DEFAULT '',
+    terminal TEXT DEFAULT ''                         -- PC desde la que se hizo
 );
 CREATE TABLE IF NOT EXISTS categorias (
     id     INTEGER PRIMARY KEY,
@@ -66,7 +69,8 @@ CREATE TABLE IF NOT EXISTS marcas (
 CREATE TABLE IF NOT EXISTS unidades (
     codigo    TEXT PRIMARY KEY COLLATE NOCASE,
     nombre    TEXT NOT NULL,
-    decimales INTEGER NOT NULL DEFAULT 0      -- 1 = se vende en fracciones (kilos, metros, litros)
+    decimales INTEGER NOT NULL DEFAULT 0,     -- 1 = se vende en fracciones (kilos, metros, litros)
+    sunat     TEXT DEFAULT ''                 -- código UN/ECE para SUNAT ('' = el de config.UNIDADES_SUNAT)
 );
 CREATE TABLE IF NOT EXISTS almacenes (
     id        INTEGER PRIMARY KEY,
@@ -94,6 +98,13 @@ CREATE TABLE IF NOT EXISTS productos (
     stock_max      REAL NOT NULL DEFAULT 0,
     ubicacion      TEXT DEFAULT '',
     lotes          INTEGER NOT NULL DEFAULT 0,            -- controla lotes y fechas de vencimiento
+    codigo_sunat   TEXT DEFAULT '',                       -- código de producto SUNAT (catálogo 25, 8 dígitos)
+    icbper         INTEGER NOT NULL DEFAULT 0,            -- bolsa de plástico: paga ICBPER por unidad
+    area           TEXT DEFAULT '',                       -- restaurante: cocina | bar | '' (no se prepara)
+    atributos      TEXT DEFAULT '{}',                     -- datos del rubro (JSON): principio activo, ISBN…
+    modelo_id      INTEGER REFERENCES productos(id),      -- variante de un modelo (tallas y colores)
+    talla          TEXT DEFAULT '',
+    color          TEXT DEFAULT '',
     imagen         BLOB,
     activo         INTEGER NOT NULL DEFAULT 1,
     creado         TEXT NOT NULL,
@@ -150,6 +161,7 @@ CREATE TABLE IF NOT EXISTS clientes (
     telefono       TEXT DEFAULT '',
     correo         TEXT DEFAULT '',
     limite_credito REAL NOT NULL DEFAULT 0,               -- 0 = sin límite
+    lista_id       INTEGER,                               -- lista de precios (distribuidora)
     notas          TEXT DEFAULT '',
     activo         INTEGER NOT NULL DEFAULT 1,
     creado         TEXT NOT NULL
@@ -214,6 +226,8 @@ CREATE TABLE IF NOT EXISTS ventas (
     pagado     REAL NOT NULL DEFAULT 0,
     saldo      REAL NOT NULL DEFAULT 0,                   -- pendiente de cobro (venta al crédito)
     vuelto     REAL NOT NULL DEFAULT 0,
+    icbper     REAL NOT NULL DEFAULT 0,                   -- impuesto a las bolsas de plástico (incluido en el total)
+    vence      TEXT,                                      -- fecha de pago del saldo (factura al crédito)
     estado     TEXT NOT NULL DEFAULT 'emitida',           -- emitida | anulada
     anulada    TEXT,
     anulada_por TEXT,
@@ -234,7 +248,9 @@ CREATE TABLE IF NOT EXISTS venta_items (
     total       REAL NOT NULL,
     costo       REAL NOT NULL DEFAULT 0,                  -- costo por unidad base al momento de vender
     impuesto    TEXT NOT NULL DEFAULT 'gravado',
-    lotes       TEXT DEFAULT ''                           -- lotes descontados (JSON)
+    lotes       TEXT DEFAULT '',                          -- lotes descontados (JSON)
+    icbper      REAL NOT NULL DEFAULT 0,                  -- ICBPER de la línea (bolsas)
+    series      TEXT DEFAULT ''                           -- números de serie o IMEI vendidos (separados por coma)
 );
 CREATE TABLE IF NOT EXISTS pagos (
     id         INTEGER PRIMARY KEY,
@@ -319,6 +335,131 @@ CREATE TABLE IF NOT EXISTS conteo_items (
     contado     REAL,                                     -- NULL = aún no contado
     PRIMARY KEY (conteo_id, producto_id)
 );
+CREATE TABLE IF NOT EXISTS notas_credito (    -- notas de crédito electrónicas (anulan o devuelven una venta)
+    id          INTEGER PRIMARY KEY,
+    venta_id    INTEGER NOT NULL REFERENCES ventas(id),
+    serie       TEXT NOT NULL,
+    numero      INTEGER NOT NULL,
+    fecha       TEXT NOT NULL,
+    motivo      TEXT NOT NULL,                            -- catálogo 09 de SUNAT (01, 02, 06)
+    descripcion TEXT NOT NULL,
+    total       REAL NOT NULL DEFAULT 0,
+    usuario     TEXT,
+    UNIQUE (serie, numero)
+);
+CREATE TABLE IF NOT EXISTS cpe (               -- comprobantes electrónicos: estado del envío a SUNAT
+    id              INTEGER PRIMARY KEY,
+    origen          TEXT NOT NULL,                        -- venta | nota
+    origen_id       INTEGER NOT NULL,
+    tipo            TEXT NOT NULL,                        -- boleta | factura | nota_credito
+    serie           TEXT NOT NULL,
+    numero          INTEGER NOT NULL,
+    fecha           TEXT NOT NULL,                        -- fecha y hora de emisión
+    estado          TEXT NOT NULL DEFAULT 'pendiente',    -- pendiente | enviado | aceptado | observado | rechazado
+                                                          -- | error | anulado
+    proveedor       TEXT DEFAULT '',
+    intentos        INTEGER NOT NULL DEFAULT 0,
+    proximo_intento TEXT,
+    ultimo_intento  TEXT,
+    codigo          TEXT DEFAULT '',                      -- código de respuesta de SUNAT o del proveedor
+    mensaje         TEXT DEFAULT '',
+    hash            TEXT DEFAULT '',                      -- valor resumen (DigestValue)
+    qr              TEXT DEFAULT '',                      -- texto del código QR
+    enlace          TEXT DEFAULT '',                      -- consulta del comprobante en el proveedor
+    enlace_pdf      TEXT DEFAULT '',
+    enlace_xml      TEXT DEFAULT '',
+    enlace_cdr      TEXT DEFAULT '',
+    baja_estado     TEXT DEFAULT '',                      -- '' | pendiente | enviada | aceptada | rechazada
+    baja_motivo     TEXT DEFAULT '',
+    baja_fecha      TEXT,
+    baja_ticket     TEXT DEFAULT '',
+    historial       TEXT DEFAULT '',                      -- números rechazados antes de reemitir (JSON)
+    respuesta       TEXT DEFAULT '',                      -- última respuesta completa (JSON), para auditoría
+    actualizado     TEXT,
+    UNIQUE (origen, origen_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cpe_estado ON cpe (estado, proximo_intento);
+CREATE TABLE IF NOT EXISTS listas_precio (      -- distribuidora: mayorista, bodeguero, especial…
+    id     INTEGER PRIMARY KEY,
+    nombre TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    ajuste REAL NOT NULL DEFAULT 0,                       -- % sobre el precio normal (-10 = 10 % menos)
+    activo INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS lista_precios (      -- precio propio de un producto en una lista
+    lista_id    INTEGER NOT NULL REFERENCES listas_precio(id) ON DELETE CASCADE,
+    producto_id INTEGER NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+    precio      REAL NOT NULL,
+    PRIMARY KEY (lista_id, producto_id)
+);
+CREATE INDEX IF NOT EXISTS idx_productos_modelo ON productos (modelo_id);
+CREATE TABLE IF NOT EXISTS venta_insumos (    -- insumos que consumieron las recetas de una venta (para revertirlos)
+    id        INTEGER PRIMARY KEY,
+    venta_id  INTEGER NOT NULL REFERENCES ventas(id) ON DELETE CASCADE,
+    insumo_id INTEGER NOT NULL REFERENCES productos(id),
+    cantidad  REAL NOT NULL,                              -- unidades base consumidas
+    costo     REAL NOT NULL DEFAULT 0,                    -- costo unitario al consumirlo
+    lotes     TEXT DEFAULT '',
+    plato     TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS recetas (          -- restaurante: insumos que lleva cada plato o bebida
+    producto_id INTEGER NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+    insumo_id   INTEGER NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+    cantidad    REAL NOT NULL CHECK (cantidad > 0),       -- en la unidad del insumo, por cada plato
+    PRIMARY KEY (producto_id, insumo_id)
+);
+CREATE TABLE IF NOT EXISTS ambientes (        -- restaurante: salón, terraza, segundo piso…
+    id     INTEGER PRIMARY KEY,
+    nombre TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    orden  INTEGER NOT NULL DEFAULT 0,
+    activo INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS mesas (
+    id          INTEGER PRIMARY KEY,
+    ambiente_id INTEGER NOT NULL REFERENCES ambientes(id),
+    nombre      TEXT NOT NULL,
+    capacidad   INTEGER NOT NULL DEFAULT 4,
+    orden       INTEGER NOT NULL DEFAULT 0,
+    activo      INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (ambiente_id, nombre)
+);
+CREATE TABLE IF NOT EXISTS pedidos (          -- la cuenta de una mesa, un pedido para llevar o un delivery
+    id         INTEGER PRIMARY KEY,
+    numero     INTEGER NOT NULL,
+    tipo       TEXT NOT NULL DEFAULT 'mesa',              -- mesa | llevar | delivery
+    mesa_id    INTEGER REFERENCES mesas(id),
+    apertura   TEXT NOT NULL,
+    personas   INTEGER NOT NULL DEFAULT 0,
+    mozo       TEXT DEFAULT '',
+    nombre     TEXT DEFAULT '',                           -- cliente (para llevar / delivery)
+    telefono   TEXT DEFAULT '',
+    direccion  TEXT DEFAULT '',
+    estado     TEXT NOT NULL DEFAULT 'abierto',           -- abierto | cuenta | cerrado | anulado | unido
+    precuenta  TEXT,                                      -- cuándo se imprimió la pre-cuenta
+    cierre     TEXT,
+    notas      TEXT DEFAULT '',
+    usuario    TEXT
+);
+CREATE TABLE IF NOT EXISTS pedido_items (
+    id          INTEGER PRIMARY KEY,
+    pedido_id   INTEGER NOT NULL REFERENCES pedidos(id) ON DELETE CASCADE,
+    producto_id INTEGER NOT NULL REFERENCES productos(id),
+    descripcion TEXT NOT NULL,
+    cantidad    REAL NOT NULL,
+    precio      REAL NOT NULL,
+    notas       TEXT DEFAULT '',
+    area        TEXT DEFAULT '',                          -- cocina | bar | '' (se sirve directo)
+    estado      TEXT NOT NULL DEFAULT 'nuevo',            -- nuevo | enviado | preparando | listo | servido | anulado
+    comanda     INTEGER,
+    creado      TEXT NOT NULL,
+    enviado     TEXT,
+    listo       TEXT,
+    venta_id    INTEGER REFERENCES ventas(id),            -- cobrado en esa venta (cuenta dividida)
+    usuario     TEXT,
+    motivo      TEXT DEFAULT ''                           -- de la anulación
+);
+CREATE INDEX IF NOT EXISTS idx_pedidos_estado ON pedidos (estado, mesa_id);
+CREATE INDEX IF NOT EXISTS idx_pedido_items ON pedido_items (pedido_id);
+CREATE INDEX IF NOT EXISTS idx_pedido_items_estado ON pedido_items (estado, area);
 CREATE INDEX IF NOT EXISTS idx_productos_barras ON productos (barras);
 CREATE INDEX IF NOT EXISTS idx_presentaciones_barras ON presentaciones (barras);
 CREATE INDEX IF NOT EXISTS idx_movimientos_producto ON movimientos (producto_id, id);
@@ -340,9 +481,27 @@ INSERT OR IGNORE INTO clientes (id, tipo_doc, num_doc, nombre, creado)
 
 CAMPOS_PRODUCTO = ("codigo", "barras", "nombre", "descripcion", "categoria_id", "marca_id", "unidad", "tipo",
                    "precio", "precio_mayor", "cantidad_mayor", "impuesto", "stock_min", "stock_max", "ubicacion",
-                   "lotes", "activo")
+                   "lotes", "activo", "codigo_sunat", "icbper", "area", "atributos", "modelo_id", "talla", "color")
+# Columnas agregadas después de la primera versión: (tabla, columna, definición). Las bases existentes las reciben
+# al abrirse; las nuevas ya las crean con el ESQUEMA.
+COLUMNAS_NUEVAS = [
+    ("productos", "codigo_sunat", "TEXT DEFAULT ''"),
+    ("productos", "icbper", "INTEGER NOT NULL DEFAULT 0"),
+    ("unidades", "sunat", "TEXT DEFAULT ''"),
+    ("ventas", "icbper", "REAL NOT NULL DEFAULT 0"),
+    ("ventas", "vence", "TEXT"),
+    ("venta_items", "icbper", "REAL NOT NULL DEFAULT 0"),
+    ("productos", "area", "TEXT DEFAULT ''"),
+    ("bitacora", "terminal", "TEXT DEFAULT ''"),
+    ("productos", "atributos", "TEXT DEFAULT '{}'"),
+    ("productos", "modelo_id", "INTEGER"),
+    ("productos", "talla", "TEXT DEFAULT ''"),
+    ("productos", "color", "TEXT DEFAULT ''"),
+    ("venta_items", "series", "TEXT DEFAULT ''"),
+    ("clientes", "lista_id", "INTEGER"),
+]
 CAMPOS_CLIENTE = ("tipo_doc", "num_doc", "nombre", "direccion", "telefono", "correo", "limite_credito", "notas",
-                  "activo")
+                  "activo", "lista_id")
 CAMPOS_PROVEEDOR = ("ruc", "nombre", "contacto", "telefono", "correo", "direccion", "notas", "activo")
 
 
@@ -355,7 +514,22 @@ class NoPermitido(ValueError):
 
 
 class BaseDatos:
-    def __init__(self, ruta=None):
+    def __init__(self, ruta=None, conexion=None):
+        """Base local (archivo SQLite) o, con `conexion` (red.ConexionRemota), la de la PC principal."""
+        self.remota = conexion is not None
+        if self.remota:
+            self.ruta = None
+            self._candado = threading.RLock()
+            self._con = conexion
+            esquema = int(conexion.info.get("esquema") or 0)
+            if esquema != VERSION_ESQUEMA:
+                conexion.close()
+                version = conexion.info.get("version", "?")
+                raise ConnectionError(
+                    f"La PC principal tiene InventaPro {version}: " + ("actualiza esta PC a esa versión"
+                                                                       if esquema > VERSION_ESQUEMA else
+                                                                       "actualiza primero la PC principal"))
+            return
         self.ruta = ruta or config.BASE_DATOS
         os.makedirs(os.path.dirname(self.ruta) or ".", exist_ok=True)
         self._candado = threading.RLock()
@@ -364,9 +538,19 @@ class BaseDatos:
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.execute("PRAGMA foreign_keys=ON")
         self._con.execute("PRAGMA synchronous=FULL")  # una venta confirmada no se pierde con un corte de luz
+        self._migrar()
         self._con.executescript(ESQUEMA)
         self._con.execute(f"PRAGMA user_version = {VERSION_ESQUEMA}")
         self._con.commit()
+
+    def _migrar(self):
+        """Agrega a una base de una versión anterior las columnas nuevas (antes del ESQUEMA, que las usa)."""
+        tablas = {f[0] for f in self._con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for tabla, columna, definicion in COLUMNAS_NUEVAS:
+            if tabla in tablas:
+                existentes = {f[1] for f in self._con.execute(f"PRAGMA table_info({tabla})")}
+                if columna not in existentes:
+                    self._con.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
 
     def cerrar(self):
         with self._candado:
@@ -380,9 +564,14 @@ class BaseDatos:
 
     @contextmanager
     def transaccion(self):
-        """Varias escrituras atómicas: dentro solo se usa la conexión que entrega (nunca otro método que escriba)."""
+        """Varias escrituras atómicas: dentro solo se usa la conexión que entrega (nunca otro método que escriba).
+
+        Empieza con BEGIN IMMEDIATE: con varias PCs en red, quien escribe toma el turno desde el inicio y las demás
+        esperan (así una lectura seguida de una escritura nunca choca con la de otra caja)."""
         with self._candado:
             try:
+                if not self._con.in_transaction:
+                    self._con.execute("BEGIN IMMEDIATE")
                 yield self._con
                 self._con.commit()
             except BaseException:
@@ -410,15 +599,25 @@ class BaseDatos:
 
     def ajustes(self) -> dict:
         datos = dict(config.AJUSTES_DEFECTO)
+        propios = {}
         for fila in self._consultar("SELECT clave, valor FROM ajustes"):
             try:
-                datos[fila["clave"]] = json.loads(fila["valor"])
+                valor = json.loads(fila["valor"])
             except ValueError:
-                pass
+                continue
+            clave, _, equipo = fila["clave"].partition("@")
+            if not equipo:
+                datos[clave] = valor
+            elif equipo == config.TERMINAL:
+                propios[clave] = valor
+        datos.update(propios)        # lo de este equipo manda sobre lo general
         return datos
 
     def ajuste(self, clave):
-        fila = self._uno("SELECT valor FROM ajustes WHERE clave = ?", (clave,))
+        fila = None
+        if clave in AJUSTES_DEL_EQUIPO:
+            fila = self._uno("SELECT valor FROM ajustes WHERE clave = ?", (f"{clave}@{config.TERMINAL}",))
+        fila = fila or self._uno("SELECT valor FROM ajustes WHERE clave = ?", (clave,))
         if fila:
             try:
                 return json.loads(fila["valor"])
@@ -442,6 +641,8 @@ class BaseDatos:
     def guardar_ajustes(self, **cambios):
         with self._candado, self._con:
             for clave, valor in cambios.items():
+                if clave in AJUSTES_DEL_EQUIPO:
+                    clave = f"{clave}@{config.TERMINAL}"
                 self._con.execute("INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON CONFLICT (clave) DO UPDATE "
                                   "SET valor = excluded.valor", (clave, json.dumps(valor, ensure_ascii=False)))
 
@@ -519,13 +720,15 @@ class BaseDatos:
     def unidad(self, codigo):
         return self._uno("SELECT * FROM unidades WHERE codigo = ?", (codigo,))
 
-    def guardar_unidad(self, codigo, nombre, decimales):
+    def guardar_unidad(self, codigo, nombre, decimales, sunat=""):
+        """`sunat`: código UN/ECE para los comprobantes electrónicos ('' = el de config.UNIDADES_SUNAT)."""
         codigo = (codigo or "").strip().upper()
         if not codigo or not (nombre or "").strip():
             raise ValueError("Escribe el código y el nombre de la unidad")
-        self._ejecutar("INSERT INTO unidades (codigo, nombre, decimales) VALUES (?, ?, ?) ON CONFLICT (codigo) DO "
-                       "UPDATE SET nombre = excluded.nombre, decimales = excluded.decimales",
-                       (codigo[:6], nombre.strip(), 1 if decimales else 0))
+        self._ejecutar("INSERT INTO unidades (codigo, nombre, decimales, sunat) VALUES (?, ?, ?, ?) ON CONFLICT "
+                       "(codigo) DO UPDATE SET nombre = excluded.nombre, decimales = excluded.decimales, "
+                       "sunat = excluded.sunat",
+                       (codigo[:6], nombre.strip(), 1 if decimales else 0, (sunat or "").strip().upper()[:3]))
         return codigo[:6]
 
     def borrar_unidad(self, codigo):
@@ -577,7 +780,9 @@ class BaseDatos:
     _SELECT_PRODUCTO = (
         "SELECT p.id, p.codigo, p.barras, p.nombre, p.descripcion, p.categoria_id, p.marca_id, p.unidad, p.tipo, "
         "p.costo, p.precio, p.precio_mayor, p.cantidad_mayor, p.impuesto, p.stock_min, p.stock_max, p.ubicacion, "
-        "p.lotes, p.activo, p.creado, p.actualizado, p.imagen IS NOT NULL AS tiene_imagen, "
+        "p.lotes, p.activo, p.creado, p.actualizado, p.imagen IS NOT NULL AS tiene_imagen, p.codigo_sunat, p.icbper, "
+        "p.area, (SELECT COUNT(*) FROM recetas r WHERE r.producto_id = p.id) AS insumos, "
+        "p.atributos, p.modelo_id, p.talla, p.color, "
         "c.nombre AS categoria, c.color AS color, m.nombre AS marca, "
         "COALESCE((SELECT SUM(s.cantidad) FROM stock s WHERE s.producto_id = p.id {almacen}), 0) AS stock "
         "FROM productos p LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN marcas m ON m.id = p.marca_id ")
@@ -872,8 +1077,8 @@ class BaseDatos:
     # ── Bitácora ──
 
     def evento(self, usuario, accion, detalle=""):
-        self._ejecutar("INSERT INTO bitacora (fecha, usuario, accion, detalle) VALUES (?, ?, ?, ?)",
-                       (fh_texto(ahora()), usuario, accion, (detalle or "")[:500]))
+        self._ejecutar("INSERT INTO bitacora (fecha, usuario, accion, detalle, terminal) VALUES (?, ?, ?, ?, ?)",
+                       (fh_texto(ahora()), usuario, accion, (detalle or "")[:500], config.TERMINAL))
 
     def bitacora(self, desde=None, hasta=None, texto="", limite=500):
         sql, parametros = "SELECT * FROM bitacora WHERE 1 = 1 ", []
@@ -894,7 +1099,8 @@ class BaseDatos:
             primera = self._con.execute("SELECT MIN(fecha) FROM ventas").fetchone()[0]
             sqlite_ok = self._con.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         try:
-            tamano = sum(os.path.getsize(self.ruta + s) for s in ("", "-wal") if os.path.exists(self.ruta + s))
+            tamano = sum(os.path.getsize(self.ruta + s) for s in ("", "-wal") if os.path.exists(self.ruta + s)) \
+                if self.ruta else 0
         except OSError:
             tamano = 0
         return {"filas": filas, "tamano": tamano, "primera_venta": primera, "sqlite": sqlite3.sqlite_version,
@@ -902,6 +1108,8 @@ class BaseDatos:
 
     def copiar_a(self, destino):
         """Copia consistente de la base (API de respaldo de SQLite), aunque se esté usando."""
+        if self.remota:
+            raise NoPermitido("Los respaldos se hacen en la PC principal")
         os.makedirs(os.path.dirname(destino) or ".", exist_ok=True)
         if os.path.exists(destino):
             os.remove(destino)

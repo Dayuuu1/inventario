@@ -5,6 +5,9 @@
 - La sesión se cierra sola tras el tiempo de inactividad configurado, salvo que haya una venta a medio hacer.
 - Guías de uso (guia.py): la primera vez, un recorrido por el programa y luego la guía de cada vista al abrirla.
 - Una vez al día se guarda una copia local de la base y, si se configuró, otra en una unidad externa.
+- Con la facturación electrónica activa, cada minuto se envían a SUNAT los comprobantes en cola (sunat.procesar).
+- En red (red.py): la PC principal comparte su base; una terminal trabaja con la de la principal (BaseDatos remota).
+  La terminal no hace respaldos ni procesa la cola de SUNAT: eso queda en la principal.
 """
 
 import asyncio
@@ -16,7 +19,7 @@ from logging.handlers import RotatingFileHandler
 
 import flet as ft
 
-from nucleo import config, respaldo, ventas
+from nucleo import config, documentos, red, respaldo, sunat, ventas
 from nucleo.basedatos import BaseDatos
 from nucleo.utils import abrir_con_sistema, ahora, dinero, escribir_atomico, fh_texto, hoy, nombre_archivo
 
@@ -29,8 +32,12 @@ log = logging.getLogger("inventapro")
 # (clave, texto, icono, icono activo, grupo)
 SECCIONES = [
     ("panel", "Panel", ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD, ""),
+    ("mesas", "Mesas", ft.Icons.TABLE_RESTAURANT_OUTLINED, ft.Icons.TABLE_RESTAURANT, "Restaurante"),
+    ("cocina", "Cocina", ft.Icons.SOUP_KITCHEN_OUTLINED, ft.Icons.SOUP_KITCHEN, "Restaurante"),
     ("vender", "Vender", ft.Icons.POINT_OF_SALE_OUTLINED, ft.Icons.POINT_OF_SALE, "Ventas"),
     ("ventas", "Ventas", ft.Icons.RECEIPT_LONG_OUTLINED, ft.Icons.RECEIPT_LONG, "Ventas"),
+    ("electronicos", "Comprobantes SUNAT", ft.Icons.CLOUD_SYNC_OUTLINED, ft.Icons.CLOUD_SYNC, "Ventas"),
+    ("garantias", "Garantías", ft.Icons.VERIFIED_USER_OUTLINED, ft.Icons.VERIFIED_USER, "Ventas"),
     ("caja", "Caja", ft.Icons.ACCOUNT_BALANCE_WALLET_OUTLINED, ft.Icons.ACCOUNT_BALANCE_WALLET, "Ventas"),
     ("clientes", "Clientes", ft.Icons.PEOPLE_OUTLINE, ft.Icons.PEOPLE, "Ventas"),
     ("productos", "Productos", ft.Icons.INVENTORY_2_OUTLINED, ft.Icons.INVENTORY_2, "Inventario"),
@@ -57,8 +64,9 @@ class App:
     def __init__(self, page: ft.Page):
         _registro_de_eventos()
         self.page = page
-        self.db = BaseDatos()
-        self.ajustes = self.db.ajustes()
+        self.error_conexion = None
+        self.db = self._abrir_base()
+        self.ajustes = self.db.ajustes() if self.db else dict(config.AJUSTES_DEFECTO)
         self.usuario = None
         self.vista = None               # "bienvenida" | "acceso" | "admin"
         self.seccion = "panel"
@@ -68,6 +76,8 @@ class App:
         self._cerrando = False
         self._ciclo_activo = False
         self._dia = hoy()
+        self._vueltas = 0
+        self._sunat_en_curso = False
 
         estilo.al_actividad = self._actividad
         estilo.al_error = self._error_inesperado
@@ -98,7 +108,77 @@ class App:
 
     # ── Arranque ──
 
+    def _abrir_base(self):
+        """La base de este equipo o, en una terminal, la de la PC principal (None si la principal no responde)."""
+        datos = red.leer_conexion()
+        if datos.get("modo") == "terminal":
+            try:
+                return BaseDatos(conexion=red.ConexionRemota(datos.get("servidor") or "", datos.get("clave") or "",
+                                                             datos.get("puerto") or red.PUERTO))
+            except (ConnectionError, OSError) as e:
+                self.error_conexion = str(e)
+                return None
+        base = BaseDatos()
+        if datos.get("compartir") and datos.get("clave_servidor") and base.ruta:
+            try:
+                red.encender_servidor(base.ruta, datos["clave_servidor"], int(datos.get("puerto_servidor") or
+                                                                                red.PUERTO),
+                                      base.ajuste("empresa_nombre") or config.TERMINAL)
+            except OSError:
+                log.exception("No se pudo compartir los datos en la red")
+        return base
+
+    def mostrar_conexion(self, error=None):
+        """Pantalla para conectar esta PC a la principal."""
+        from .conexion import PantallaConexion
+        self.guia.cerrar(marcar=False)
+        self.cerrar_dialogos()
+        self.vista = "conexion"
+        self.usuario = None
+        self.shell = None
+        self.raiz.content = PantallaConexion(self, error).control
+        self.page.update()
+
+    def conectar(self, servidor, clave, puerto=red.PUERTO):
+        """Pasa a trabajar con los datos de la PC principal."""
+        try:
+            base = BaseDatos(conexion=red.ConexionRemota(servidor, clave, puerto))
+        except (ConnectionError, OSError) as e:
+            self.aviso(str(e), tipo="error", duracion=8000)
+            return
+        red.apagar_servidor()           # una terminal no comparte datos propios
+        red.guardar_conexion(modo="terminal", servidor=servidor, clave=clave, puerto=int(puerto), compartir=False)
+        self._cambiar_base(base)
+        self.evento("red.conectar", f"Terminal {config.TERMINAL} conectada a {servidor}")
+        self.aviso(f"Conectada a la PC principal ({base._con.info.get('nombre', servidor)})", tipo="ok")
+
+    def usar_local(self):
+        """Deja la red: esta PC vuelve a trabajar con su propia base."""
+        red.guardar_conexion(modo="local")
+        self._cambiar_base(BaseDatos())
+
+    def _cambiar_base(self, base):
+        if self.db is not None:
+            try:
+                self.db.cerrar()
+            except Exception:
+                log.exception("Cerrar la base anterior")
+        self.db = base
+        self.error_conexion = None
+        self.usuario = None
+        self.secciones = {}
+        self.cerrar_dialogos()
+        self.recargar_ajustes()
+        Marca.fijar(self.ajustes["color_primario"])
+        self.page.theme = estilo.tema(Marca.primario)
+        self.page.dark_theme = estilo.tema(Marca.primario, oscuro=True)
+        self.page.title = self.titulo_ventana()
+        self.page.run_task(self.iniciar)
+
     async def iniciar(self):
+        if self.db is None:
+            self.mostrar_conexion(self.error_conexion)
+            return
         if not self.db.hay_usuarios():
             from .bienvenida import Bienvenida
             self.vista = "bienvenida"
@@ -159,20 +239,36 @@ class App:
         self.ir(seccion or self.seccion or self.inicio())
 
     def inicio(self):
-        """La primera sección del rol: el cajero empieza vendiendo; los demás en el panel."""
-        if self.usuario and self.usuario["rol"] == "cajero":
+        """La primera sección del rol: el cajero empieza vendiendo (o en las mesas, en un restaurante), el mozo en las
+        mesas, la cocina en su pantalla y los demás en el panel."""
+        rol = self.usuario["rol"] if self.usuario else ""
+        restaurante = "restaurante" in config.modulos_activos(self.ajustes)
+        if rol == "mozo" or rol == "cajero" and restaurante:
+            return "mesas" if restaurante else "panel"
+        if rol == "cocinero":
+            return "cocina"
+        if rol == "cajero":
             return "vender"
         return "panel"
 
     def puede(self, permiso):
         return bool(self.usuario) and permiso in config.PERMISOS.get(self.usuario["rol"], set())
 
+    def disponible(self, seccion):
+        """El rol puede verla y, si es de un módulo (restaurante…), el módulo está activo."""
+        modulo = config.seccion_de_modulo(seccion)
+        return self.puede(seccion) and (modulo is None or modulo in config.modulos_activos(self.ajustes))
+
     def ir(self, seccion):
-        if not self.puede(seccion):
+        if not self.disponible(seccion):
             seccion = "panel" if self.puede("panel") else self.inicio()
+            if not self.disponible(seccion):
+                seccion = next((c for c, *_ in SECCIONES if self.disponible(c)), "panel")
         self.seccion = seccion
         if seccion not in self.secciones:
             self.secciones[seccion] = self._crear_seccion(seccion)
+            if self.secciones[seccion].control.key is None:     # para que la transición distinga cada vista
+                self.secciones[seccion].control.key = ft.ValueKey(f"seccion-{seccion}")
         vista = self.secciones[seccion]
         self.shell.mostrar(seccion, vista.control)
         self.page.update()
@@ -191,6 +287,18 @@ class App:
         if clave == "ventas":
             from .ventas import Ventas
             return Ventas(self)
+        if clave == "electronicos":
+            from .electronicos import Electronicos
+            return Electronicos(self)
+        if clave == "garantias":
+            from .garantias import Garantias
+            return Garantias(self)
+        if clave == "mesas":
+            from .restaurante import Mesas
+            return Mesas(self)
+        if clave == "cocina":
+            from .restaurante import Cocina
+            return Cocina(self)
         if clave == "caja":
             from .caja import Caja
             return Caja(self)
@@ -238,6 +346,7 @@ class App:
         self.evento("sesion.inicio", f"Rol: {config.ROLES[usuario['rol']][0]}")
         self.mostrar_admin(self.inicio())
         self.guia.al_iniciar_sesion()
+        self.procesar_sunat()
 
     def cerrar_sesion(self, motivo=""):
         if self.usuario:
@@ -265,6 +374,50 @@ class App:
     def actualizar_estado(self):
         if self.shell:
             self.shell.actualizar_estado()
+
+    # ── Facturación electrónica ──
+
+    def procesar_sunat(self):
+        """Envía en segundo plano los comprobantes en cola (sin bloquear la pantalla)."""
+        if not sunat.activo(self.ajustes) or self._sunat_en_curso:
+            return
+        self._sunat_en_curso = True
+
+        def terminado(_=None):
+            self._sunat_en_curso = False
+            self.actualizar_estado()
+            vista = self.seccion_viva("electronicos")
+            if vista:
+                vista.refrescar()
+
+        def fallo(_):
+            self._sunat_en_curso = False
+        self.en_segundo_plano(lambda: sunat.procesar(self.db, self.ajustes), terminado, fallo)
+
+    def imprimir_venta(self, venta, formato=None, nota=None):
+        """Comprobante en PDF (ticket o A4 según Ajustes, o el `formato` pedido); si es electrónico, con su QR."""
+        if nota:
+            fila = sunat.obtener(self.db, nota.get("cpe_id")) if nota.get("cpe_id") else None
+        else:
+            fila = sunat.de_venta(self.db, venta["id"])
+        electronico = sunat.datos_impresion(self.db, fila, self.ajustes) if fila else None
+        logo = self.logo()
+        if formato == "a4":
+            datos = documentos.comprobante_a4(venta, self.ajustes, logo, electronico, nota)
+        elif formato == "ticket":
+            ancho = int(self.ajustes.get("ticket_ancho") or 80)
+            datos = documentos.ticket(venta, self.ajustes, logo, ancho if ancho in (58, 80) else 80, electronico, nota)
+        else:
+            datos = documentos.comprobante(venta, self.ajustes, logo, electronico, nota)
+        nombre = (nota or venta)["documento"] + ("-A4" if formato == "a4" else "")
+        return self.abrir_pdf(datos, nombre)
+
+    async def abrir_enlace(self, url):
+        try:
+            await ft.UrlLauncher().launch_url(url)
+        except Exception:
+            import webbrowser
+            webbrowser.open(url)
 
     @property
     def moneda(self):
@@ -304,10 +457,17 @@ class App:
                 if hoy() != self._dia:
                     self._dia = hoy()
                     threading.Thread(target=self._respaldos_automaticos, daemon=True).start()
+                self._vueltas += 1
+                if self.usuario and self._vueltas % 3 == 0 and not self.db.remota:   # cada minuto: cola de SUNAT
+                    self.procesar_sunat()
+                if self.shell is not None and (self.db.remota or red.servidor_activo()):
+                    self.actualizar_estado()       # terminales conectadas / estado de la red
             except Exception:
                 log.exception("Ciclo de fondo")
 
     def _respaldos_automaticos(self):
+        if self.db is None or self.db.remota:      # en una terminal, los respaldos los hace la PC principal
+            return
         ajustes = self.db.ajustes()
         if ajustes.get("respaldo_local", True):
             try:
@@ -364,7 +524,7 @@ class App:
         if e.ctrl and e.key == "L":
             self.cerrar_sesion("Bloqueo manual")
             return
-        if e.key == "F1" and self.puede("vender") and not self._pila:
+        if e.key == "F1" and self.disponible("vender") and not self._pila:
             self.ir("vender")
             return
         vista = self.secciones.get(self.seccion)
@@ -414,6 +574,10 @@ class App:
     def _error_inesperado(self, error):
         if isinstance(error, ValueError):   # validaciones del motor: el mensaje ya es para el usuario
             self.aviso(str(error), tipo="aviso", duracion=6000)
+            return
+        if isinstance(error, ConnectionError):
+            self.aviso(f"{error}. Revisa que la PC principal esté encendida, con InventaPro abierto y en la misma "
+                       "red; luego vuelve a intentarlo.", tipo="error", duracion=9000)
             return
         self.aviso(f"Ocurrió un error inesperado ({type(error).__name__}). Se guardó el detalle en el registro de "
                    "eventos; puedes seguir trabajando.", tipo="error", duracion=7000)

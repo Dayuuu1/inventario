@@ -3,7 +3,9 @@ importación desde Excel."""
 
 import flet as ft
 
-from nucleo import codigos, compras, config, documentos, exportar, importar, inventario, reportes
+import json
+
+from nucleo import codigos, compras, config, documentos, exportar, importar, inventario, reportes, restaurante, rubros
 from nucleo.basedatos import DatoDuplicado, NoPermitido
 from nucleo.utils import (abrir_con_sistema, cantidad, coincide, fecha_desde, fh_corta, hoy, margen, numero, plural,
                           redondear)
@@ -261,8 +263,33 @@ class FichaProducto:
         self.unidad = desplegable("Unidad de medida", [(u["codigo"], f"{u['codigo']} · {u['nombre']}")
                                                        for u in self.db.unidades()], p.get("unidad") or "UND",
                                   expand=True)
-        self.tipo = desplegable("Tipo", list(config.TIPOS_PRODUCTO.items()), p.get("tipo") or "producto", expand=True,
+        modulos = config.modulos_activos(app.ajustes)
+        tipos = [(k, v) for k, v in config.TIPOS_PRODUCTO.items()
+                 if k != "modelo" or "variantes" in modulos or p.get("tipo") == "modelo"]
+        self.tipo = desplegable("Tipo", tipos, p.get("tipo") or "producto", expand=True,
                                 on_change=con_evento(lambda e: self._tipo_cambiado()))
+        # Datos del rubro (farmacia, series, libros…) y tallas y colores
+        datos_rubro = rubros.atributos(p)
+        self.campos_rubro = {}
+        for clave, etiqueta_, tipo_campo in config.campos_de_modulos(app.ajustes):
+            valor = datos_rubro.get(clave)
+            if tipo_campo == "si_no":
+                self.campos_rubro[clave] = ft.Switch(label=etiqueta_, value=bool(valor))
+            elif tipo_campo == "numero":
+                self.campos_rubro[clave] = estilo.campo_numero(etiqueta_, valor or "", 0, expand=True)
+            else:
+                self.campos_rubro[clave] = campo(etiqueta_, valor or "", expand=True, max_length=80)
+        self.con_variantes = "variantes" in modulos
+        self.tallas = campo("Tallas", "", expand=True, max_length=120, pista="S M L XL  ·  38 39 40",
+                            on_change=con_evento(lambda e: self._pintar_matriz()))
+        self.colores = campo("Colores", "", expand=True, max_length=200, pista="Negro, Blanco, Azul",
+                             on_change=con_evento(lambda e: self._pintar_matriz()))
+        if p.get("tipo") == "modelo":
+            tallas_, colores_, _ = rubros.matriz(self.db, p["id"])
+            self.tallas.value, self.colores.value = " ".join(tallas_), ", ".join(c for c in colores_ if c)
+        self.matriz = ft.Column(spacing=6)
+        self.stock_variantes = {}
+        self.aplicar_precio = ft.Switch(label="Aplicar el precio del modelo a todas sus variantes", value=False)
         self.ubicacion = campo("Ubicación", p.get("ubicacion") or "", expand=True, max_length=40,
                                hint_text="Estante, pasillo")
         self.imagen_caja = ft.Container()
@@ -285,6 +312,13 @@ class FichaProducto:
         self.impuesto = desplegable(f"Afectación al {app.ajustes.get('impuesto_nombre') or 'impuesto'}",
                                     list(config.IMPUESTOS.items()), p.get("impuesto") or "gravado", expand=True,
                                     visible=pct > 0)
+        self.codigo_sunat = campo("Código de producto SUNAT", p.get("codigo_sunat") or "", expand=True, max_length=8,
+                                  input_filter=ft.NumbersOnlyInputFilter(),
+                                  pista=app.ajustes.get("sunat_codigo_producto") or "8 dígitos (opcional)",
+                                  tooltip="Catálogo 25 de SUNAT (UNSPSC). Vacío = el código por defecto de Ajustes")
+        self.icbper = ft.Switch(label=f"Es bolsa de plástico: cobra ICBPER ({app.moneda} "
+                                      f"{float(app.ajustes.get('icbper_monto') or 0):.2f} por bolsa)",
+                                value=bool(p.get("icbper")))
         self.presentaciones = [dict(x) for x in self.db.presentaciones(p["id"])] if p else []
         self.lista_presentaciones = ft.Column(spacing=8)
         self.ultimo_costo = secundario("", 12)
@@ -303,11 +337,23 @@ class FichaProducto:
         self.lote_inicial = campo("Lote", "", expand=True, max_length=30)
         self.vence_inicial = estilo.SelectorFecha(lambda: app.page, None, etiqueta_="Vence", ancho=160, opcional=True)
 
+        # Restaurante: dónde se prepara y la receta (insumos que descuenta cada plato)
+        self.con_restaurante = "restaurante" in config.modulos_activos(app.ajustes)
+        self.area = desplegable("Se prepara en", list(config.AREAS_PREPARACION.items()),
+                                p.get("area") if p else ("cocina" if self.con_restaurante else ""), expand=True,
+                                visible=self.con_restaurante)
+        self.receta = [dict(r) for r in restaurante.receta(self.db, p["id"])] if p else []
+        self.lista_receta = ft.Column(spacing=6)
+        self.costo_receta = ft.Text("", size=13, weight=ft.FontWeight.W_600)
+        self.pestanas = self.PESTANAS + ([("receta", "Receta", ft.Icons.MENU_BOOK_OUTLINED)]
+                                         if self.con_restaurante else []) + \
+            ([("tallas", "Tallas y colores", ft.Icons.CHECKROOM)] if self.con_variantes else [])
+
         self.error = ft.Text("", color=estilo.ROJO, size=12.5, visible=False)
         self.pestana = "general"
         self.selector = ft.SegmentedButton(
             segments=[ft.Segment(value=k, label=ft.Text(t, size=12.5), icon=ft.Icon(i, size=16))
-                      for k, t, i in self.PESTANAS],
+                      for k, t, i in self.pestanas],
             selected=[self.pestana], show_selected_icon=False, on_change=con_evento(self._cambiar_pestana),
             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)))
         self.cuerpo = ft.Container(height=360)
@@ -333,6 +379,8 @@ class FichaProducto:
                                                                    Marca.acento_claro)], spacing=2, expand=True),
                         self.marca], spacing=10),
                 ft.Row([self.unidad, self.tipo, self.ubicacion], spacing=10),
+                *([self.area] if self.con_restaurante else []),
+                *self._bloque_rubro(),
             ], spacing=12, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
             ft.Column([self.imagen_caja,
                        boton("Imagen…", ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED, tarea(self._elegir_imagen), "fantasma",
@@ -349,6 +397,8 @@ class FichaProducto:
             ft.Row([self.costo, self.precio, self.margen], spacing=10),
             *(c for c in (nota_costo, self.ultimo_costo if self.ultimo_costo.value else None) if c),
             ft.Row([self.precio_mayor, self.cantidad_mayor, self.impuesto], spacing=10),
+            ft.Row([self.codigo_sunat, ft.Container(self.icbper, expand=2)], spacing=10,
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.Row([estilo.etiqueta("Presentaciones (otras formas de vender)"), ft.Container(expand=True),
                     boton("Agregar", ft.Icons.ADD, accion(self._agregar_presentacion), "fantasma", alto=30)]),
             self.lista_presentaciones,
@@ -385,9 +435,159 @@ class FichaProducto:
                 controles_inventario.append(ft.Row([
                     boton("Ajustar stock", ft.Icons.TUNE, accion(self._ajustar)),
                     boton("Ver kardex", ft.Icons.HISTORY, accion(dialogo_kardex, self.app, p))], spacing=8))
-        return {"general": general, "precios": precios,
-                "inventario": ft.Column(controles_inventario, spacing=12, scroll=ft.ScrollMode.AUTO,
-                                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH)}
+        paneles = {"general": general, "precios": precios,
+                   "inventario": ft.Column(controles_inventario, spacing=12, scroll=ft.ScrollMode.AUTO,
+                                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH)}
+        if self.con_restaurante:
+            from .componentes import SelectorProducto
+            buscador = SelectorProducto(self.app, self._agregar_insumo, pista="Agregar insumo (arroz, carne, aceite…)",
+                                        reenfocar=False)
+            self._pintar_receta(actualizar_=False)
+            paneles["receta"] = ft.Column([
+                secundario("Lo que lleva una porción. Al vender el plato, estos insumos salen del inventario y su "
+                           "costo es el costo del plato (la utilidad sale real).", 12),
+                buscador.control, self.lista_receta, self.costo_receta,
+            ], spacing=10, scroll=ft.ScrollMode.AUTO, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        if self.con_variantes:
+            self._pintar_matriz(actualizar_=False)
+            paneles["tallas"] = ft.Column([
+                secundario("Para ropa y calzado: el modelo agrupa sus tallas y colores. Cada combinación es un "
+                           "producto con su stock y su código de barras (imprime sus etiquetas en Productos).", 12),
+                self.tallas,
+                ft.Row([estilo.chip(n, False, accion(self._tallas_sugeridas, t))
+                        for n, t in config.TALLAS_SUGERIDAS.items()], wrap=True, spacing=6, run_spacing=6),
+                self.colores,
+                ft.Row([estilo.chip(c, False, accion(self._agregar_color, c)) for c in config.COLORES_SUGERIDOS],
+                       wrap=True, spacing=6, run_spacing=6),
+                self.matriz, self.aplicar_precio,
+            ], spacing=10, scroll=ft.ScrollMode.AUTO, horizontal_alignment=ft.CrossAxisAlignment.STRETCH) \
+                if self.tipo.value == "modelo" else ft.Column([estilo.aviso_caja(
+                    "Para crear tallas y colores, elige en General el tipo «Modelo con tallas y colores».",
+                    estilo.AZUL, ft.Icons.CHECKROOM)])
+        return paneles
+
+    # ── Datos del rubro y tallas ──
+
+    def _bloque_rubro(self):
+        controles = []
+        p = self.producto or {}
+        if p.get("modelo_id"):
+            modelo = self.db.producto(p["modelo_id"])
+            controles.append(estilo.aviso_caja(
+                f"Variante de «{modelo['nombre'] if modelo else '—'}» · talla {p['talla'] or '—'} · "
+                f"color {p['color'] or '—'}", estilo.VIOLETA, ft.Icons.CHECKROOM, 12))
+        if self.campos_rubro:
+            campos_ = list(self.campos_rubro.values())
+            textos = [c for c in campos_ if not isinstance(c, ft.Switch)]
+            interruptores = [c for c in campos_ if isinstance(c, ft.Switch)]
+            controles.append(estilo.etiqueta("Datos del rubro"))
+            for n in range(0, len(textos), 2):
+                controles.append(ft.Row(textos[n:n + 2], spacing=10))
+            controles += interruptores
+        return controles
+
+    def _atributos(self):
+        datos = rubros.atributos(self.producto or {})
+        for clave, control in self.campos_rubro.items():
+            if isinstance(control, ft.Switch):
+                datos[clave] = bool(control.value)
+            elif clave == "garantia_meses":
+                datos[clave] = int(numero(control.value, 0) or 0)
+            else:
+                datos[clave] = (control.value or "").strip()
+        return json.dumps({k: v for k, v in datos.items() if v not in ("", None)}, ensure_ascii=False)
+
+    def _tallas_sugeridas(self, texto_):
+        self.tallas.value = texto_
+        actualizar(self.tallas)
+        self._pintar_matriz()
+
+    def _agregar_color(self, color):
+        actuales = [c.strip() for c in (self.colores.value or "").split(",") if c.strip()]
+        if color not in actuales:
+            actuales.append(color)
+        self.colores.value = ", ".join(actuales)
+        actualizar(self.colores)
+        self._pintar_matriz()
+
+    def _pintar_matriz(self, actualizar_=True):
+        """Vista previa de talla × color: el stock de las que existen y el stock inicial de las nuevas."""
+        tallas = rubros._lista(self.tallas.value) or ["Única"]
+        colores = rubros._lista((self.colores.value or "").replace(",", " , ").split(",")) if self.colores.value \
+            else [""]
+        colores = [c.strip() for c in colores if c.strip()] or [""]
+        existentes = rubros.matriz(self.db, self.producto["id"])[2] if self.producto else {}
+        filas = [ft.Row([ft.Container(width=110)] + [ft.Container(ft.Text(t, size=12.5, weight=ft.FontWeight.W_700),
+                                                                  width=70, alignment=ft.Alignment.CENTER)
+                                                     for t in tallas], spacing=6)]
+        for color in colores:
+            fila = [ft.Container(ft.Text(color or "Sin color", size=12.5, weight=ft.FontWeight.W_600), width=110)]
+            for talla in tallas:
+                actual = existentes.get((talla, color))
+                if actual:
+                    fila.append(ft.Container(ft.Text(cantidad(actual["stock"]), size=13, weight=ft.FontWeight.W_700),
+                                             width=70, height=40, alignment=ft.Alignment.CENTER, border_radius=8,
+                                             bgcolor=estilo.suave(estilo.VERDE, 0.10), tooltip="Ya existe (stock)"))
+                    continue
+                clave = (talla, color)
+                campo_ = self.stock_variantes.get(clave) or estilo.campo_numero(None, None, 0, ancho=70,
+                                                                               hint_text="0")
+                self.stock_variantes[clave] = campo_
+                fila.append(campo_)
+            filas.append(ft.Row(fila, spacing=6))
+        nuevas = sum(1 for c in colores for t in tallas if (t, c) not in existentes)
+        self.matriz.controls = [estilo.etiqueta(f"Stock inicial de las nuevas ({nuevas})" if nuevas else
+                                                "Todas las combinaciones ya existen"),
+                                ft.Column(filas, spacing=6, scroll=ft.ScrollMode.AUTO)]
+        if actualizar_:
+            actualizar(self.matriz)
+
+    def _agregar_insumo(self, insumo):
+        if self.producto and insumo["id"] == self.producto["id"]:
+            self.app.aviso("Un plato no puede ser insumo de sí mismo", tipo="aviso")
+            return
+        if any(r["insumo_id"] == insumo["id"] for r in self.receta):
+            return
+        self.receta.append({"insumo_id": insumo["id"], "nombre": insumo["nombre"], "unidad": insumo["unidad"],
+                            "costo": insumo["costo"], "cantidad": 1.0 if insumo["unidad"] == "UND" else 0.1})
+        self._pintar_receta()
+
+    def _pintar_receta(self, actualizar_=True):
+        moneda = self.app.moneda
+        ver_costos = self.app.puede("ver_costos")
+        filas = []
+        for r in self.receta:
+            cantidad_ = estilo.campo_numero(None, r["cantidad"], 3, ancho=110, suffix=ft.Text(r["unidad"], size=11))
+
+            def cambio(e, r=r):
+                r["cantidad"] = numero(e.control.value, 0) or 0
+                self._pintar_costo_receta()
+            cantidad_.on_change = con_evento(cambio)
+            filas.append(ft.Row([
+                ft.Icon(ft.Icons.EGG_OUTLINED, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Text(r["nombre"], size=13, expand=True), cantidad_,
+                secundario(f"{moneda} {r['costo'] * r['cantidad']:,.2f}" if ver_costos else "", 12),
+                estilo.boton_icono(ft.Icons.CLOSE, "Quitar", accion(self._quitar_insumo, r), 16)], spacing=8))
+        self.lista_receta.controls = filas or [secundario("Sin receta: el plato no descuenta insumos.", 12)]
+        self._pintar_costo_receta(actualizar_)
+        if actualizar_:
+            actualizar(self.lista_receta)
+
+    def _pintar_costo_receta(self, actualizar_=True):
+        if not self.receta or not self.app.puede("ver_costos"):
+            self.costo_receta.value = ""
+        else:
+            costo = sum(r["costo"] * float(r["cantidad"] or 0) for r in self.receta)
+            precio = numero(self.precio.value, 0) or 0
+            self.costo_receta.value = (f"Costo de la porción: {self.app.moneda} {costo:,.2f}" +
+                                       (f" · margen {(precio - costo) / precio * 100:.0f} % sobre el precio"
+                                        if precio else ""))
+        if actualizar_:
+            actualizar(self.costo_receta)
+
+    def _quitar_insumo(self, r):
+        self.receta.remove(r)
+        self._pintar_receta()
 
     def _cambiar_pestana(self, e):
         self.pestana = e.control.selected[0]
@@ -554,7 +754,12 @@ class FichaProducto:
                  "cantidad_mayor": numero(self.cantidad_mayor.value, 0) or 0,
                  "impuesto": self.impuesto.value or "gravado", "stock_min": numero(self.stock_min.value, 0) or 0,
                  "stock_max": numero(self.stock_max.value, 0) or 0, "ubicacion": (self.ubicacion.value or "").strip(),
-                 "lotes": 1 if self.lotes.value and not servicio else 0}
+                 "lotes": 1 if self.lotes.value and not servicio else 0,
+                 "codigo_sunat": (self.codigo_sunat.value or "").strip(), "icbper": 1 if self.icbper.value else 0,
+                 "area": (self.area.value or "") if self.con_restaurante else (p or {}).get("area", ""),
+                 "atributos": self._atributos()}
+        if datos["codigo_sunat"] and len(datos["codigo_sunat"]) != 8:
+            return self._error("El código de producto SUNAT tiene 8 dígitos", "precios")
         if datos["precio_mayor"] and not datos["cantidad_mayor"]:
             return self._error("Indica desde qué cantidad rige el precio por mayor", "precios")
         try:
@@ -580,6 +785,19 @@ class FichaProducto:
             return self._error(str(e))
         if self.imagen_cambiada and p:
             db.fijar_imagen(producto_id, self.imagen)
+        if self.con_restaurante:
+            try:
+                restaurante.guardar_receta(db, producto_id, [r for r in self.receta if float(r["cantidad"] or 0) > 0])
+            except ValueError as e:
+                return self._error(str(e), "receta")
+        if self.con_variantes and datos["tipo"] == "modelo" and (self.tallas.value or "").strip():
+            colores = [c.strip() for c in (self.colores.value or "").split(",") if c.strip()]
+            stock = {k: numero(c.value, 0) or 0 for k, c in self.stock_variantes.items()}
+            nuevas = rubros.crear_variantes(db, producto_id, self.tallas.value, colores, stock, app.usuario["usuario"])
+            if self.aplicar_precio.value:
+                rubros.aplicar_precio(db, producto_id, datos["precio"], datos.get("precio_mayor"))
+            if nuevas:
+                app.aviso(f"Se crearon {len(nuevas)} tallas y colores con su código de barras", tipo="ok")
         app.evento("producto.editar" if p else "producto.crear", f"{codigo} {nombre}")
         app.cerrar_dialogo()
         app.aviso("Producto guardado", tipo="ok")

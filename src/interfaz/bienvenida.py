@@ -151,7 +151,14 @@ class Bienvenida:
         return ft.Column([
             secundario("¿Qué tipo de negocio tienes? Prepararemos las categorías, las unidades de medida (unidad, "
                        "kilo, metro, caja…) y el control de lotes y vencimientos que necesitas.", 13),
-            self.rubros], spacing=12, expand=True)
+            self.rubros,
+            ft.Container(ft.Row([
+                ft.Icon(ft.Icons.LAN_OUTLINED, color=Marca.acento_claro, size=20),
+                ft.Text("¿Ya tienes InventaPro en otra PC del negocio?", size=13, weight=ft.FontWeight.W_600),
+                ft.TextButton("Conectar esta PC a la principal", icon=ft.Icons.ARROW_FORWARD,
+                              on_click=accion(self.app.mostrar_conexion))], spacing=8),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=6), border_radius=10,
+                bgcolor=estilo.suave(Marca.primario, 0.06))], spacing=12, expand=True)
 
     def _elegir_rubro(self, clave):
         self.rubro = clave
